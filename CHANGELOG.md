@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.9
+
+- Rebuilt by the VIper store's CI from the same source; no functional change.
+
 ## v0.1.8
 
 - With a leg holster on, a holstered pistol now goes into it, whatever belt you wear. Before, some tactical belts without a holster of their own kept it floating at the hip. New setting "Leg holster takes the pistol" (on by default).
