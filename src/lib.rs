@@ -1,7 +1,8 @@
 //! Appearance Menu: wear any clothing item the game has, listed by name. **F8** opens it
 //! (arrows / Enter / Backspace; on a list, type to search).
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(test, allow(dead_code))]
 
 extern crate alloc;
 
@@ -10,6 +11,7 @@ mod camera;
 mod catalog;
 mod copy;
 mod guard;
+mod holster;
 mod trace;
 mod custom;
 mod fast;
@@ -36,6 +38,7 @@ use viper::appearance::{Item, Outfit};
 use viper::menu::{Event, Input, Menu, MenuHandler, Page, Row};
 use viper::{Error, Flow, Game, Key, Mod, Model, Result, ScriptHandle};
 
+#[cfg(not(test))]
 viper::register!(register);
 
 fn register(m: &mut Mod) {
@@ -47,6 +50,7 @@ fn register(m: &mut Mod) {
         .filter_map(|i| m.setting(&format!("preset_{i}")).and_then(|v| parse_preset(v, true)))
         .collect();
     let seconds = m.setting_u64("preview_seconds").unwrap_or(20).clamp(5, 120);
+    let preset_clothing_only_toml = m.setting_bool("preset_clothing_only");
     let wardrobe = Wardrobe {
         mine_only: m.setting_bool("only_my_character").unwrap_or(true),
         replace: m.setting_bool("replace_same_place").unwrap_or(true),
@@ -55,6 +59,8 @@ fn register(m: &mut Mod) {
         preview_on: m.setting_bool("preview").unwrap_or(true),
         camera_on: m.setting_bool("menu_camera").unwrap_or(true),
         shop_on: m.setting_bool("wardrobe_screen").unwrap_or(true),
+        preset_clothing_only: preset_clothing_only_toml.unwrap_or(false),
+        preset_clothing_only_toml,
         preview_ms: seconds * 1000,
         presets,
         ..Wardrobe::default()
@@ -75,9 +81,50 @@ fn register(m: &mut Mod) {
         let bar = window.clone();
         window::confirm(g, &window, "Rescan", RESCAN_TEXT, move |g, yes| if yes { sets::toggle(&slot, &bar, g) } else { Ok(()) })
     });
+    let leg = Rc::new(RefCell::new(holster::LegHolster::default()));
+    holster::AUTO.store(m.setting_bool("leg_holster_first").unwrap_or(true), Ordering::Relaxed);
+    {
+        let leg = leg.clone();
+        let w = wardrobe.clone();
+        m.on_start(move |g| {
+            let leg = leg.clone();
+            let w = w.clone();
+            g.every(1000, move |g| {
+                if !holster::AUTO.load(Ordering::Relaxed) {
+                    return Ok(Flow::Continue);
+                }
+                // Not while the menu is open or a change of its own is loading.
+                if w.try_borrow().map_or(true, |w| w.menu_open || w.busy.is_some() || w.preview.is_some()) {
+                    return Ok(Flow::Continue);
+                }
+                let plan = leg.borrow_mut().tick(g);
+                if let Some(plan) = plan {
+                    holster::run(g, leg.clone(), plan);
+                }
+                Ok(Flow::Continue)
+            });
+            Ok(())
+        });
+    }
+    let w_pin = wardrobe.clone();
+    m.on_start(move |g| {
+        if let Ok(mut w) = w_pin.try_borrow_mut() {
+            w.read_presets(g);
+            w.sync_pin_redirects(g);
+        }
+        let w = w_pin.clone();
+        g.every(1500, move |g| {
+            if let Ok(mut w) = w.try_borrow_mut() {
+                w.persist_tick(g);
+            }
+            Ok(Flow::Continue)
+        });
+        Ok(())
+    });
     let w = wardrobe.clone();
     m.on_unload(move |g| {
-        let w = w.borrow();
+        let mut w = w.borrow_mut();
+        w.clear_lead_redirects(g);
         w.screen.hide(g);
         w.camera.off(g);
         w.show_originals(g);
@@ -113,6 +160,7 @@ struct SharedMenu(Rc<RefCell<Wardrobe>>);
 impl MenuHandler for SharedMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
         let mut w = self.0.borrow_mut();
+        w.menu_open = true;
         let reopen = w.reopen.take();
         match &reopen {
             Some((_, who)) => w.other = *who,
@@ -133,6 +181,7 @@ impl MenuHandler for SharedMenu {
 
     fn closed(&mut self, g: &Game<'_>) {
         let mut w = self.0.borrow_mut();
+        w.menu_open = false;
         w.leave_shop(g);
         w.camera.off(g);
         w.free_other(g);
@@ -505,6 +554,31 @@ struct Wardrobe {
     move_to: Vec<String>,
     /// The preset of each hotkey.
     preset_keys: Vec<String>,
+    /// Persistent preset per lead character: `[Jason, Lucia]`.
+    preset_pins: [String; 2],
+    /// When ON, applying or auto-restoring a preset on the same ped model skips identity slots
+    /// (Hair, Head/Face, Skin, Facial Hair, Makeup, Body/Shape, Marks, Piercings, Nails, Tattoos)
+    /// and applies only clothing/wardrobe/footwear/headwear/wearable accessories.
+    preset_clothing_only: bool,
+    /// Value of `preset_clothing_only` read from `mods/viper_appearance_menu.toml` on startup.
+    preset_clothing_only_toml: Option<bool>,
+    menu_open: bool,
+    last_pin_apply: u64,
+    /// `true` while an asynchronous player model swap (`become_npc` / `wear`) is in flight.
+    npc_swapping: bool,
+    /// Last live player ped handle observed by `persist_tick`, and when it became settled.
+    pin_seen_who: Option<ScriptHandle>,
+    pin_seen_since: u64,
+    /// Protagonist handle already auto-swapped to a custom NPC preset (avoids loops / fighting restore).
+    pin_swapped_from: Option<ScriptHandle>,
+    /// Active archetype-map redirects installed for `[Jason, Lucia]` so the game natively
+    /// spawns that protagonist using the target NPC's 3D model while preserving full protagonist identity.
+    lead_redirects: [Option<Model>; 2],
+    /// Last observed protagonist slot (`0` = Jason, `1` = Lucia).
+    last_lead_slot: usize,
+    /// Set when the user explicitly chooses "Back to my character" so `persist_tick` does not
+    /// immediately re-install archetype redirects until they wear or re-pin a preset.
+    redirects_suppressed: bool,
     /// The folder to open the menu at.
     reopen: Option<(String, Option<ScriptHandle>)>,
     delete_asked: bool,
@@ -657,6 +731,7 @@ enum Go {
     ToggleCamera,
     ToggleMine,
     ToggleReplace,
+    TogglePresetClothingOnly,
     Test,
 }
 
@@ -701,6 +776,7 @@ const SETTINGS_ROWS: Branch = &[
     (Go::ToggleCamera, "Camera in the menu", "On: while the menu is open, the camera stands in front of the character, who waits. Ins / Del turn, Home / End zoom."),
     (Go::ToggleMine, "Only this character's clothes", "On: the lists leave out clothes made for the other main character. Off: they show both."),
     (Go::ToggleReplace, "Replace the same place", "On: a new hat takes the old hat off. Off: pieces are worn on top of each other and may overlap."),
+    (Go::TogglePresetClothingOnly, "Presets: Clothing Only (Keep Hair/Skin/Tattoos)", "On: applying or auto-restoring a preset on the same character changes only clothes/accessories and keeps your current hair, skin, face, body, and tattoos. Off: loads the full preset."),
     (Go::Rescan, "Debug: rescan NPC clothes", "Not needed to play. Looks for NPC clothes again after a game update. It explains itself and asks first; choose it again to stop."),
 ];
 
@@ -856,6 +932,61 @@ const UNNAMED_BODY: &str = "Unnamed";
 /// Not part of a change of clothes: hair, body, nails, piercings.
 fn is_body(s: Slot) -> bool {
     matches!(s, Slot::Body | Slot::Nails | Slot::Piercing)
+}
+
+/// Top-level sections that belong to character identity/body rather than wearable clothing.
+const IDENTITY_SECTIONS: &[&str] = &[
+    "Body parts",
+    "Body shape",
+    "Hair",
+    "Makeup",
+    "Skin",
+    "Marks",
+    "Tattoos",
+    "Piercings",
+];
+
+/// Returns `true` if a section path (from `Piece::kind` or `kinds::KINDS`) represents a
+/// character identity/appearance slot (hair, head/face, skin, facial hair, eyebrows/makeup,
+/// body/shape, wounds/marks, piercings, or tattoos) rather than wearable clothing/accessories.
+fn is_identity_section(place: &str) -> bool {
+    let top = place.split(SEP).next().unwrap_or("");
+    if IDENTITY_SECTIONS.contains(&top) {
+        return true;
+    }
+    if top == "Special" {
+        return place.starts_with("Special / Wounds")
+            || place.starts_with("Special / Mannequin")
+            || matches!(
+                place,
+                "Special / Presets / Old body presets"
+                    | "Special / Presets / Character presets"
+                    | "Special / Presets / Face damage presets"
+                    | "Special / Presets / Personality presets"
+                    | "Special / Presets / Spine stretch presets"
+            );
+    }
+    false
+}
+
+/// Returns `true` if a piece is an identity/appearance slot that should be preserved (not
+/// overwritten by a preset) when `Presets: Clothing Only` is enabled.
+fn is_identity_piece(body: bool, slot: Slot, place: &str) -> bool {
+    body || is_body(slot) || is_identity_section(place)
+}
+
+/// Merges `preset` onto `current` in Clothing-Only mode:
+/// - Keeps all identity/appearance items currently on the ped (Hair, Head/Face, Skin, Facial Hair,
+///   Eyebrows/Makeup, Body/Shape, Marks, Piercings, Nails, Tattoos).
+/// - Replaces wearable clothing/wardrobe/footwear/headwear/accessory items with those from `preset`.
+fn merge_clothing_only<F: Fn(u32) -> bool>(current: &[Item], preset: &[Item], is_identity: F) -> Vec<Item> {
+    let mut out: Vec<Item> = current.iter().copied().filter(|i| is_identity(i.hash)).collect();
+    for &item in preset {
+        if !is_identity(item.hash) && !out.iter().any(|existing| existing.hash == item.hash) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 fn who_of(name: &str) -> Who {
@@ -1223,6 +1354,7 @@ impl Wardrobe {
                     Go::ToggleCamera => Row::toggle(label, self.camera_on),
                     Go::ToggleMine => Row::toggle(label, self.mine_only),
                     Go::ToggleReplace => Row::toggle(label, self.replace),
+                    Go::TogglePresetClothingOnly => Row::toggle(label, self.preset_clothing_only),
                     Go::Back | Go::OwnSet | Go::Me | Go::Random | Go::Rescan => Row::action(label),
                     Go::Sets => Row::submenu(label).detail(format!("{}", self.sets.len())),
                     _ => Row::submenu(label),
@@ -1311,10 +1443,23 @@ impl Wardrobe {
             Go::Me if self.other.is_some() => self.bring_back(g)?,
             Go::Me => {
                 self.npc_job += 1;
+                self.npc_swapping = false;
                 self.leave_previews(g);
-                g.restore_player_model()?;
-                self.release_npc();
-                say(g, "You are yourself again");
+                let had_redirect = self.clear_lead_redirects(g);
+                self.redirects_suppressed = true;
+                self.pin_swapped_from = None;
+                if g.player_model_changed() {
+                    g.restore_player_model()?;
+                    self.release_npc();
+                    say(g, "You are yourself again");
+                } else if had_redirect {
+                    self.release_npc();
+                    say(g, "Character redirect cleared — switch character or reload save to restore original look");
+                } else {
+                    g.restore_player_model()?;
+                    self.release_npc();
+                    say(g, "You are yourself again");
+                }
             }
             Go::Rescan => {
                 let slot = self.scan.clone();
@@ -1337,6 +1482,7 @@ impl Wardrobe {
             }
             Go::ToggleMine => self.mine_only = on,
             Go::ToggleReplace => self.replace = on,
+            Go::TogglePresetClothingOnly => self.set_preset_clothing_only(g, on),
         }
         Ok(())
     }
@@ -1422,12 +1568,24 @@ impl Wardrobe {
             say(g, "Get out of the vehicle first");
             return Ok(());
         }
+        // Install an archetype redirect for the active protagonist so future save loads,
+        // character switches, showers, and respawns natively spawn this protagonist with
+        // `model`'s mesh while keeping full protagonist identity (switch wheel, trunk, garages, weapons).
+        if model != LEAD_MAN && model != LEAD_WOMAN {
+            self.redirects_suppressed = false;
+            if let Ok(cur_model) = g.player().and_then(|p| p.model()) {
+                if let Some(slot) = self.active_lead_slot(cur_model) {
+                    self.set_lead_redirect(g, slot, Some(model));
+                }
+            }
+        }
         self.leave_previews(g);
         say(g, "Loading the NPC...");
         let this = self.this.clone();
         let until = g.now_ms() + NPC_LOAD_MS;
         let mut then = Some(then);
         self.npc_job += 1;
+        self.npc_swapping = true;
         let id = self.npc_job;
         g.every(150, move |g| {
             if this.upgrade().is_none_or(|w| w.try_borrow().is_ok_and(|w| w.npc_job != id)) {
@@ -1437,6 +1595,13 @@ impl Wardrobe {
                 Ok(()) => {}
                 Err(Error::ModelStreaming) if g.now_ms() < until => return Ok(Flow::Continue),
                 Err(e) => {
+                    if let Some(this) = this.upgrade() {
+                        if let Ok(mut w) = this.try_borrow_mut() {
+                            if w.npc_job == id {
+                                w.npc_swapping = false;
+                            }
+                        }
+                    }
                     say(g, &format!("Can't become this NPC: {e}"));
                     return Ok(Flow::Stop);
                 }
@@ -1446,6 +1611,10 @@ impl Wardrobe {
             g.after(500, move |g| {
                 let Some(this) = this.upgrade() else { return Ok(()) };
                 let Ok(mut w) = this.try_borrow_mut() else { return Ok(()) };
+                if w.npc_job != id {
+                    return Ok(());
+                }
+                w.npc_swapping = false;
                 w.npc_arrived(g, then.take().flatten())
             });
             Ok(Flow::Stop)
@@ -2198,6 +2367,27 @@ impl Wardrobe {
 
     fn slot_of(&self, hash: u32) -> Slot {
         self.by_hash.get(&hash).map_or(Slot::Body, |&k| self.pieces[k].slot)
+    }
+
+    /// Returns `true` if `hash` belongs to an identity/appearance slot (Hair, Head/Face, Skin,
+    /// Facial Hair, Eyebrows/Makeup, Body/Shape, Marks, Piercings, Nails, Tattoos) or is unknown.
+    fn is_identity_hash(&self, hash: u32) -> bool {
+        self.by_hash.get(&hash).map_or(true, |&k| {
+            let p = &self.pieces[k];
+            is_identity_piece(p.body, p.slot, p.kind)
+        })
+    }
+
+    /// Returns `true` if `items` already includes at least one identity/body piece (false for a
+    /// freshly spawned bare redirected NPC ped that still needs its full preset applied).
+    fn has_identity_items(&self, items: &[Item]) -> bool {
+        items.iter().any(|i| self.is_identity_hash(i.hash))
+    }
+
+    /// Applies only the clothing/wardrobe/accessory items from `preset` onto `current`,
+    /// preserving all current Hair/Head/Face/Skin/Makeup/Body/Tattoo items.
+    fn merge_preset_clothing_only(&self, current: &[Item], preset: &[Item]) -> Vec<Item> {
+        merge_clothing_only(current, preset, |h| self.is_identity_hash(h))
     }
 
     /// `base` with clothes taken off and `extra` put on.
@@ -3007,6 +3197,9 @@ impl MenuHandler for Wardrobe {
                     self.go(g, menu, go, false)?;
                 }
             }
+            Event::Toggled { page: at, row, on } if (presets::PAGES..presets::PAGES + presets::LEVELS).contains(&at) => {
+                self.folder_toggle(g, menu, (at - presets::PAGES) as usize, row, on)?;
+            }
             Event::Toggled { page, row, on } => {
                 if let Some(&(go, ..)) = branch(page).and_then(|b| b.get(row)) {
                     self.go(g, menu, go, on)?;
@@ -3131,5 +3324,212 @@ impl MenuHandler for Wardrobe {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn identity_sections_exclude_hair_skin_face_body_makeup_tattoos() {
+        let excluded = [
+            "Body parts / Head",
+            "Body parts / Upper body",
+            "Body parts / Lower body",
+            "Body parts / Eyes",
+            "Body parts / Teeth",
+            "Body parts / Nipples / Skin",
+            "Body parts / Genitals / Shape",
+            "Body shape / Overall / Weight",
+            "Body shape / Overall / Muscle",
+            "Hair / Head hair / Style",
+            "Hair / Head hair / Old hair",
+            "Hair / Beard / Style",
+            "Hair / Beard / Color",
+            "Hair / Stubble / Style",
+            "Hair / Mustache / Style",
+            "Hair / Eyebrows / Makeup",
+            "Hair / Body hair / Color",
+            "Makeup / Eyes / Eyeliner",
+            "Skin / Skin tone",
+            "Skin / Tan / Suntan / Head",
+            "Skin / Pigment / Freckles / Legs",
+            "Skin / Other marks / Set 1 / Head",
+            "Marks / Scars / Head",
+            "Marks / Bruise / Body",
+            "Marks / Blood / Head",
+            "Tattoos / Arms / Sleeve / Left",
+            "Tattoos / Face / Forehead / Whole",
+            "Tattoos / Back / Full",
+            "Tattoos / Torso / Chest / Center",
+            "Piercings / Face / Lip",
+            "Piercings / Ears / Upper left ear",
+            "Special / Wounds / Head",
+            "Special / Mannequin / Head",
+            "Special / Presets / Old body presets",
+            "Special / Presets / Character presets",
+            "Special / Presets / Face damage presets",
+            "Special / Presets / Personality presets",
+            "Special / Presets / Spine stretch presets",
+        ];
+        for place in excluded {
+            assert!(is_identity_section(place), "expected identity section to be excluded: {place}");
+            assert!(is_identity_piece(false, Slot::Other, place), "expected identity piece: {place}");
+        }
+    }
+
+    #[test]
+    fn clothing_sections_and_slots_are_preserved() {
+        let preserved = [
+            (Slot::Top, "Tops / T-shirts"),
+            (Slot::BaseTop, "Tops / Base layer tops"),
+            (Slot::Jacket, "Outerwear / Jackets"),
+            (Slot::Jacket, "Outerwear / Vests"),
+            (Slot::Bottom, "Bottoms / Pants"),
+            (Slot::BaseBottom, "Bottoms / Leggings & tights"),
+            (Slot::Full, "Full outfits / Dresses"),
+            (Slot::Bra, "Underwear / Bras"),
+            (Slot::Undies, "Underwear / Underwear"),
+            (Slot::Socks, "Underwear / Socks"),
+            (Slot::Feet, "Footwear / Shoes"),
+            (Slot::Armor, "Armor / Torso"),
+            (Slot::Head, "Headwear / Hats"),
+            (Slot::Head, "Headwear / Helmets"),
+            (Slot::Head, "Headwear / Wigs"),
+            (Slot::Ears, "Headwear / Headphones"),
+            (Slot::Eyes, "Eyewear / Sunglasses"),
+            (Slot::Mask, "Face wear / Masks"),
+            (Slot::Hands, "Hands / Gloves"),
+            (Slot::Watch, "Jewelry / Watches"),
+            (Slot::Wrist, "Jewelry / Bracelets"),
+            (Slot::Neck, "Jewelry / Necklaces"),
+            (Slot::Rings, "Jewelry / Rings"),
+            (Slot::Other, "Bags / Straps"),
+            (Slot::Other, "Belts / Buckles"),
+            (Slot::Other, "Gear / Cameras"),
+            (Slot::Other, "Extras / Badges"),
+            (Slot::Other, "Special / Presets / Hoodie presets"),
+            (Slot::Other, "Special / Presets / Hat presets"),
+            (Slot::Other, "Special / Fitted"),
+        ];
+        for (slot, place) in preserved {
+            assert!(!is_identity_section(place), "clothing section wrongly marked identity: {place}");
+            assert!(!is_identity_piece(false, slot, place), "clothing piece wrongly excluded: {place}");
+        }
+    }
+
+    #[test]
+    fn body_flag_and_body_slots_always_excluded() {
+        assert!(is_identity_piece(true, Slot::Top, "Tops / T-shirts"));
+        assert!(is_identity_piece(false, Slot::Body, "Other / Custom"));
+        assert!(is_identity_piece(false, Slot::Nails, "Hands / Fingernails"));
+        assert!(is_identity_piece(false, Slot::Piercing, "Jewelry / Piercings"));
+    }
+
+    #[test]
+    fn kinds_table_entries_classify_accurately() {
+        // Real GTA VI kind hashes from kinds::KINDS:
+        let identity_kinds = [
+            0x378A_D10C, // heads -> Body parts / Head
+            0x3817_131D, // bodyuppers -> Body parts / Upper body
+            0x4492_5BFD, // bodylowers -> Body parts / Lower body
+            0x2B7F_9BC8, // skintone -> Skin / Skin tone
+            0x44D2_709F, // beard -> Hair / Beard / Style
+            0x129C_4311, // stubble -> Hair / Stubble / Style
+            0x0242_A48F, // makeupbrows -> Hair / Eyebrows / Makeup
+            0x424F_80A0, // makeupeyeliner -> Makeup / Eyes / Eyeliner
+            0x006F_ABE3, // tattooarmlwrltinn -> Tattoos / Arms / Lower / Left inner
+            0x0D1F_1B4D, // tattoobackfull -> Tattoos / Back / Full
+            0x0F32_7CC6, // piercinginvlip -> Piercings / Face / Lip
+            0x3D1D_8833, // gorehead -> Special / Wounds / Head
+        ];
+        for kh in identity_kinds {
+            let (_, place) = kinds::find(kh).expect("known identity kind hash");
+            assert!(is_identity_section(place), "kind {kh:08X} ({place}) should be excluded");
+        }
+
+        let clothing_kinds = [
+            0x1B3E_549C, // shirts
+            0x1D4C_528A, // pants
+            0x119F_1244, // helmets
+            0x1FA3_2872, // swimsuit
+            0x485E_E834, // vests -> Outerwear / Vests
+            0x2BBA_24D3, // beltbuckles -> Belts / Buckles
+            0x36F7_8B53, // bagstraps -> Bags / Straps
+            0x3F7F_3587, // badges -> Extras / Badges
+            0x50FA_3613, // wigs -> Headwear / Wigs
+        ];
+        for kh in clothing_kinds {
+            let (_, place) = kinds::find(kh).expect("known clothing kind hash");
+            assert!(!is_identity_section(place), "kind {kh:08X} ({place}) should be preserved");
+        }
+    }
+
+    #[test]
+    fn merge_clothing_only_preserves_current_identity_and_applies_preset_clothes() {
+        const CUR_HEAD: u32 = 0x1001;
+        const CUR_HAIR: u32 = 0x1002;
+        const CUR_SKIN: u32 = 0x1003;
+        const CUR_TATTOO: u32 = 0x1004;
+        const CUR_SHIRT: u32 = 0x2001;
+        const CUR_PANTS: u32 = 0x2002;
+
+        const PRE_HEAD: u32 = 0x1011;
+        const PRE_HAIR: u32 = 0x1012;
+        const PRE_TATTOO: u32 = 0x1014;
+        const PRE_JACKET: u32 = 0x2011;
+        const PRE_SHOES: u32 = 0x2012;
+        const PRE_HAT: u32 = 0x2013;
+
+        let is_identity = |h: u32| (h & 0xF000) == 0x1000;
+
+        let current = vec![
+            Item { hash: CUR_HEAD, variant: 1 },
+            Item { hash: CUR_HAIR, variant: 2 },
+            Item { hash: CUR_SKIN, variant: 3 },
+            Item { hash: CUR_TATTOO, variant: 4 },
+            Item { hash: CUR_SHIRT, variant: 5 },
+            Item { hash: CUR_PANTS, variant: 6 },
+        ];
+        let preset = vec![
+            Item { hash: PRE_HEAD, variant: 10 },
+            Item { hash: PRE_HAIR, variant: 11 },
+            Item { hash: PRE_TATTOO, variant: 12 },
+            Item { hash: PRE_JACKET, variant: 20 },
+            Item { hash: PRE_SHOES, variant: 21 },
+            Item { hash: PRE_HAT, variant: 22 },
+        ];
+
+        let merged = merge_clothing_only(&current, &preset, is_identity);
+        let hashes: Vec<u32> = merged.iter().map(|i| i.hash).collect();
+        assert_eq!(hashes, vec![CUR_HEAD, CUR_HAIR, CUR_SKIN, CUR_TATTOO, PRE_JACKET, PRE_SHOES, PRE_HAT]);
+
+        // Idempotence: applying the same preset again on the already-dressed ped yields identical items.
+        let again = merge_clothing_only(&merged, &preset, is_identity);
+        assert_eq!(again.len(), merged.len());
+        for (a, b) in again.iter().zip(merged.iter()) {
+            assert_eq!((a.hash, a.variant), (b.hash, b.variant));
+        }
+    }
+
+    #[test]
+    fn preset_options_persistence_and_toml_resolution() {
+        // Default OFF when neither TOML nor file is set.
+        assert_eq!(presets::resolve_preset_clothing_only(None, None), (false, false));
+        // TOML ON with no file -> ON.
+        assert_eq!(presets::resolve_preset_clothing_only(Some(true), None), (true, false));
+
+        // In-game toggle persisted with no TOML key -> persists across restarts.
+        let saved = presets::format_preset_options(true, None);
+        assert_eq!(presets::resolve_preset_clothing_only(None, Some(&saved)), (true, false));
+
+        // User subsequently changes TOML to false -> TOML takes effect and triggers rewrite.
+        assert_eq!(presets::resolve_preset_clothing_only(Some(false), Some(&saved)), (false, true));
+
+        // User toggles ON in-game while TOML stays false -> in-game choice persists.
+        let saved_after = presets::format_preset_options(true, Some(false));
+        assert_eq!(presets::resolve_preset_clothing_only(Some(false), Some(&saved_after)), (true, false));
     }
 }

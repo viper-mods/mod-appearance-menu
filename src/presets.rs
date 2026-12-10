@@ -17,6 +17,13 @@ const OLD: &str = "presets.txt";
 const OLD_KEPT: &str = "presets_before_folders.txt";
 /// Which preset each hotkey wears.
 const KEYS: &str = "preset_keys.txt";
+/// Persistent preset per lead character (`[0] = Jason`, `[1] = Lucia`).
+const PINS: &str = "preset_pins.txt";
+/// Persisted preset application options (e.g. `clothing_only`).
+const OPTIONS: &str = "preset_options.txt";
+/// How long a player ped must stay continuously alive and settled (out of loading,
+/// cutscenes, scripted cameras, and autosaves) before auto-presets may fire.
+const PIN_SETTLE_MS: u64 = 4_500;
 pub const KEY_COUNT: usize = 5;
 /// Keeps a folder without presets.
 const FOLDER: &str = "_folder.txt";
@@ -37,11 +44,61 @@ pub const LEVELS: u32 = 20;
 pub enum To {
     Save,
     NewFolder,
+    ToggleClothingOnly,
     Folder(String),
     Preset(String),
     Rename,
     Delete,
     Nothing,
+}
+
+/// Parses `preset_options.txt` into `(stored_clothing_only, last_seen_toml)`.
+pub(crate) fn parse_preset_options(text: &str) -> (Option<bool>, Option<Option<bool>>) {
+    let mut stored = None;
+    let mut toml_seen = None;
+    for line in text.trim_start_matches('\u{FEFF}').lines() {
+        let Some((k, v)) = line.trim().split_once('=') else { continue };
+        match k.trim() {
+            "clothing_only" => match v.trim() {
+                "true" | "1" | "yes" | "on" => stored = Some(true),
+                "false" | "0" | "no" | "off" => stored = Some(false),
+                _ => {}
+            },
+            "toml" => match v.trim() {
+                "true" | "1" => toml_seen = Some(Some(true)),
+                "false" | "0" => toml_seen = Some(Some(false)),
+                "none" => toml_seen = Some(None),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    (stored, toml_seen)
+}
+
+pub(crate) fn format_preset_options(clothing_only: bool, toml: Option<bool>) -> String {
+    let toml_str = match toml {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "none",
+    };
+    format!("clothing_only={clothing_only}\ntoml={toml_str}\n")
+}
+
+/// Resolves the effective `preset_clothing_only` flag from startup TOML and `preset_options.txt`.
+/// Returns `(effective_value, should_rewrite_file)`.
+pub(crate) fn resolve_preset_clothing_only(toml: Option<bool>, file_text: Option<&str>) -> (bool, bool) {
+    let Some(text) = file_text else {
+        return (toml.unwrap_or(false), false);
+    };
+    let (stored, toml_seen) = parse_preset_options(text);
+    if let Some(prev_toml) = toml_seen {
+        if prev_toml != toml {
+            // The user changed `preset_clothing_only` in the launcher TOML since last run.
+            return (toml.unwrap_or(false), true);
+        }
+    }
+    (stored.unwrap_or_else(|| toml.unwrap_or(false)), false)
 }
 
 /// An open folder.
@@ -158,25 +215,159 @@ impl Wardrobe {
         }
         bring_over(g);
         let keys = g.read_mod_text(KEYS).unwrap_or_default();
-        self.preset_keys = keys.lines().map(|l| l.trim().to_string()).collect();
+        self.preset_keys = keys.trim_start_matches('\u{FEFF}').lines().map(|l| l.trim().to_string()).collect();
         self.preset_keys.resize(KEY_COUNT, String::new());
+        let pins = g.read_mod_text(PINS).unwrap_or_default();
+        let mut pl = pins.trim_start_matches('\u{FEFF}').lines().map(|l| l.trim().to_string());
+        self.preset_pins[0] = pl.next().unwrap_or_default();
+        self.preset_pins[1] = pl.next().unwrap_or_default();
+        let opts = g.read_mod_text(OPTIONS).ok();
+        let (effective, rewrite) = resolve_preset_clothing_only(self.preset_clothing_only_toml, opts.as_deref());
+        self.preset_clothing_only = effective;
+        if rewrite {
+            self.write_preset_options(g);
+        }
+    }
+
+    pub fn write_preset_options(&self, g: &Game<'_>) {
+        let body = format_preset_options(self.preset_clothing_only, self.preset_clothing_only_toml);
+        let _ = g.write_mod_file(OPTIONS, body.as_bytes());
+    }
+
+    pub fn set_preset_clothing_only(&mut self, g: &Game<'_>, on: bool) {
+        self.preset_clothing_only = on;
+        self.write_preset_options(g);
+        self.last_pin_apply = 0;
+        if on {
+            say(g, "Presets: Clothing Only ON (keeping hair/skin/tattoos)");
+        } else {
+            say(g, "Presets: Clothing Only OFF (applying full presets)");
+        }
     }
 
     fn write_keys(&self, g: &Game<'_>) {
         let _ = g.write_mod_file(KEYS, (self.preset_keys.join("\n") + "\n").as_bytes());
     }
 
-    /// Hotkeys follow a preset or a folder that moved (`None`: deleted).
+    fn write_pins(&self, g: &Game<'_>) {
+        let body = format!("{}\n{}\n", self.preset_pins[0], self.preset_pins[1]);
+        let _ = g.write_mod_file(PINS, body.as_bytes());
+    }
+
+    /// Hotkeys and character pins follow a preset or a folder that moved (`None`: deleted).
     fn follow(&mut self, g: &Game<'_>, from: &str, to: Option<&str>) {
-        let mut changed = false;
+        let mut changed_keys = false;
         for k in &mut self.preset_keys {
             let rest = if k == from { Some("") } else { k.strip_prefix(from).filter(|r| r.starts_with('/')) };
             let Some(new) = rest.map(|r| to.map_or(String::new(), |t| format!("{t}{r}"))) else { continue };
             *k = new;
-            changed = true;
+            changed_keys = true;
         }
-        if changed {
+        if changed_keys {
             self.write_keys(g);
+        }
+        let mut changed_pins = false;
+        for p in &mut self.preset_pins {
+            let rest = if p == from { Some("") } else { p.strip_prefix(from).filter(|r| r.starts_with('/')) };
+            let Some(new) = rest.map(|r| to.map_or(String::new(), |t| format!("{t}{r}"))) else { continue };
+            *p = new;
+            changed_pins = true;
+        }
+        if changed_pins {
+            self.write_pins(g);
+            self.sync_pin_redirects(g);
+        }
+    }
+
+    /// Installs or clears the archetype-map redirect for lead slot `0` (Jason) or `1` (Lucia).
+    /// When redirected to `target`, the game engine natively spawns that protagonist with
+    /// `target`'s 3D model on save loads, character switches, showers, and respawns — keeping
+    /// full protagonist identity (switch wheel, car trunk, garages, weapons, no duplicate ped).
+    pub fn set_lead_redirect(&mut self, g: &Game<'_>, slot: usize, target: Option<Model>) {
+        let lead = if slot == 0 { LEAD_MAN } else { LEAD_WOMAN };
+        let want = target.filter(|&t| t != lead);
+        if self.lead_redirects[slot] == want {
+            if let Some(t) = want {
+                if !g.is_model_redirected(lead) {
+                    let _ = g.request_model(t);
+                    let _ = g.redirect_model(lead, t);
+                }
+            }
+            return;
+        }
+        if self.lead_redirects[slot].is_some() || g.is_model_redirected(lead) {
+            let _ = g.restore_model(lead);
+            self.lead_redirects[slot] = None;
+        }
+        if let Some(t) = want {
+            let _ = g.request_model(t);
+            match g.redirect_model(lead, t) {
+                Ok(()) => {
+                    self.lead_redirects[slot] = Some(t);
+                    viper::log!(
+                        "appearance: native model redirect {} -> {:016X}",
+                        if slot == 0 { "Jason" } else { "Lucia" },
+                        t.hash()
+                    );
+                }
+                Err(e) => {
+                    viper::log!(
+                        "appearance: redirect {} -> {:016X} failed: {e}",
+                        if slot == 0 { "Jason" } else { "Lucia" },
+                        t.hash()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Undoes any archetype-map redirects installed by this mod for Jason or Lucia.
+    /// Returns `true` if at least one redirect was active.
+    pub fn clear_lead_redirects(&mut self, g: &Game<'_>) -> bool {
+        let mut cleared = false;
+        for slot in 0..2 {
+            let lead = if slot == 0 { LEAD_MAN } else { LEAD_WOMAN };
+            if self.lead_redirects[slot].take().is_some() || g.is_model_redirected(lead) {
+                let _ = g.restore_model(lead);
+                cleared = true;
+            }
+        }
+        cleared
+    }
+
+    /// Ensures `ARCHETYPE_MAP` redirects match any custom-model presets pinned to Jason or Lucia.
+    pub fn sync_pin_redirects(&mut self, g: &Game<'_>) {
+        if self.redirects_suppressed {
+            return;
+        }
+        for slot in 0..2 {
+            let lead = if slot == 0 { LEAD_MAN } else { LEAD_WOMAN };
+            let path = self.preset_pins[slot].clone();
+            let want = if path.is_empty() {
+                None
+            } else {
+                self.preset(g, &path)
+                    .and_then(|p| (p.model != 0 && p.model != lead.hash()).then_some(Model::from_hash(p.model)))
+            };
+            self.set_lead_redirect(g, slot, want);
+        }
+    }
+
+    /// Maps the current player model back to protagonist slot `0` (Jason) or `1` (Lucia),
+    /// including when that protagonist was spawned natively through an active archetype redirect.
+    pub fn active_lead_slot(&self, model: Model) -> Option<usize> {
+        if model == LEAD_MAN {
+            Some(0)
+        } else if model == LEAD_WOMAN {
+            Some(1)
+        } else if self.lead_redirects[0] == Some(model) && self.lead_redirects[1] != Some(model) {
+            Some(0)
+        } else if self.lead_redirects[1] == Some(model) && self.lead_redirects[0] != Some(model) {
+            Some(1)
+        } else if self.lead_redirects[0] == Some(model) && self.lead_redirects[1] == Some(model) {
+            Some(self.last_lead_slot)
+        } else {
+            None
         }
     }
 
@@ -187,9 +378,27 @@ impl Wardrobe {
         }
     }
 
+    fn pin_label(&self, path: &str) -> &'static str {
+        match (self.preset_pins[0] == path, self.preset_pins[1] == path) {
+            (true, true) => "Jason + Lucia",
+            (true, false) => "Jason",
+            (false, true) => "Lucia",
+            (false, false) => "off",
+        }
+    }
+
     fn preset_row(&self, path: &str, label: &str) -> Row {
-        let key = self.preset_keys.iter().position(|k| k == path).map_or(String::new(), |i| format!("key {}", i + 1));
-        Row::submenu(label).detail(key).description("Opens this preset: wear, change, rename, move or delete it.")
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(i) = self.preset_keys.iter().position(|k| k == path) {
+            parts.push(format!("key {}", i + 1));
+        }
+        let pin = self.pin_label(path);
+        if pin != "off" {
+            parts.push(format!("persist: {pin}"));
+        }
+        Row::submenu(label)
+            .detail(parts.join(", "))
+            .description("Opens this preset: wear, persist across switches/loads, hotkey, rename, move or delete it.")
     }
 
     fn folder_rows(&self, g: &Game<'_>, path: &str, find: &str) -> (Vec<Row>, Vec<To>) {
@@ -215,6 +424,14 @@ impl Wardrobe {
             let what = "Asks for a name, then saves everything: the character, all clothes, and the whole body.";
             out.push((Row::action("Save current look here...").description(what), To::Save));
             out.push((Row::action("New folder...").description("Asks for a name, then makes a folder here."), To::NewFolder));
+            if path.is_empty() {
+                out.push((
+                    Row::toggle("Presets: Clothing Only (Keep Hair/Skin/Tattoos)", self.preset_clothing_only).description(
+                        "On: applying or auto-restoring a preset on the same character changes only clothes/accessories and keeps your current hair, skin, face, body, and tattoos. Off: loads the full preset.",
+                    ),
+                    To::ToggleClothingOnly,
+                ));
+            }
         }
         let (folders, presets) =
             if launcher { (Vec::new(), self.presets.iter().map(|p| p.name.clone()).collect()) } else { list(g, path) };
@@ -295,6 +512,7 @@ impl Wardrobe {
                 menu.close();
                 self.ask_folder(g, path)?;
             }
+            To::ToggleClothingOnly => {}
             To::Rename => {
                 menu.close();
                 self.ask_rename_folder(g, path)?;
@@ -327,6 +545,14 @@ impl Wardrobe {
                 }
             }
             To::Nothing => {}
+        }
+        Ok(())
+    }
+
+    pub fn folder_toggle(&mut self, g: &Game<'_>, _menu: &mut Menu, level: usize, row: usize, on: bool) -> Result<()> {
+        let Some(to) = self.levels.get(level).and_then(|l| l.rows.get(row)).cloned() else { return Ok(()) };
+        if matches!(to, To::ToggleClothingOnly) {
+            self.set_preset_clothing_only(g, on);
         }
         Ok(())
     }
@@ -431,13 +657,17 @@ impl Wardrobe {
         let p = self.preset(g, at)?;
         let wear = if p.launcher {
             "Puts these clothes on. Made in the launcher; change or delete it there."
+        } else if self.preset_clothing_only {
+            "Clothing Only is ON: puts on clothes/accessories while keeping your current hair, skin, face, body, and tattoos (full body still loads when changing character model)."
         } else {
             "Loads everything: the character, all clothes and the whole body."
         };
         let key = self.preset_keys.iter().position(|k| k == at).map_or(String::from("none"), |i| format!("Wear Preset {}", i + 1));
+        let pin = self.pin_label(at);
         let mut rows = alloc::vec![
             Row::action("Wear").detail(format!("{} pieces", p.items.len())).description(wear),
             Row::action("Hotkey").detail(key).description("Choose to go through the five preset hotkeys. The keys themselves are set in the launcher."),
+            Row::action("Persist for character").detail(pin).description("Auto-reapplies this preset for Jason or Lucia across character switches, save loads, and forced outfit changes."),
         ];
         if !p.launcher {
             rows.push(Row::action("Replace with the look now").description("Keeps the name, but saves how this character looks now in it. The old look is lost."));
@@ -471,8 +701,54 @@ impl Wardrobe {
                     p.set_rows(rows);
                 }
             }
-            2 => self.save_to(g, &at)?,
-            3 => {
+            2 => {
+                // Cycle persistence: if preset is specific to Jason or Lucia, toggle that character;
+                // otherwise cycle off -> Jason -> Lucia -> off.
+                let p_model = self.preset(g, &at).map_or(0, |p| p.model);
+                if p_model == LEAD_MAN.hash() {
+                    if self.preset_pins[0] == at {
+                        self.preset_pins[0].clear();
+                    } else {
+                        self.preset_pins[0] = at.clone();
+                    }
+                } else if p_model == LEAD_WOMAN.hash() {
+                    if self.preset_pins[1] == at {
+                        self.preset_pins[1].clear();
+                    } else {
+                        self.preset_pins[1] = at.clone();
+                    }
+                } else {
+                    match (self.preset_pins[0] == at, self.preset_pins[1] == at) {
+                        (false, false) => self.preset_pins[0] = at.clone(),
+                        (true, false) => {
+                            self.preset_pins[0].clear();
+                            self.preset_pins[1] = at.clone();
+                        }
+                        _ => {
+                            self.preset_pins[0].clear();
+                            self.preset_pins[1].clear();
+                        }
+                    }
+                }
+                self.write_pins(g);
+                self.redirects_suppressed = false;
+                self.sync_pin_redirects(g);
+                self.pin_swapped_from = None;
+                self.last_pin_apply = 0;
+                let pin = self.pin_label(&at);
+                let is_custom = p_model != 0 && p_model != LEAD_MAN.hash() && p_model != LEAD_WOMAN.hash();
+                if is_custom && pin != "off" {
+                    say(g, &format!("Preset persistence ({}): {pin} (native redirect active)", last(&at)));
+                } else {
+                    say(g, &format!("Preset persistence ({}): {pin}", last(&at)));
+                }
+                let rows = self.preset_page(g).map(|p| p.rows).unwrap_or_default();
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(rows);
+                }
+            }
+            3 => self.save_to(g, &at)?,
+            4 => {
                 menu.close();
                 let this = self.this.clone();
                 let was = last(&at).to_string();
@@ -493,7 +769,7 @@ impl Wardrobe {
                     done
                 })?;
             }
-            4 => {
+            5 => {
                 let mut f = alloc::vec![String::new()];
                 walk(g, "", 0, &mut f, &mut Vec::new());
                 f.retain(|f| f != parent(&at));
@@ -567,26 +843,51 @@ impl Wardrobe {
 
     /// Loads everything in a preset. One from the launcher has only clothes.
     fn wear(&mut self, g: &Game<'_>, p: Preset) -> Result<()> {
+        self.redirects_suppressed = false;
         let model = self.subject(g)?.model()?.hash();
         if p.model == 0 {
+            let _ = self.load(g);
             let (who, now) = self.current(g)?;
-            let items = self.redress(&now, &p.items);
+            let items = if self.preset_clothing_only {
+                self.merge_preset_clothing_only(&now, &p.items)
+            } else {
+                self.redress(&now, &p.items)
+            };
             self.change(g, who, &now, items, format!("Wearing preset: {}", p.name));
             return Ok(());
         }
         if p.model == model {
+            if self.preset_clothing_only {
+                let _ = self.load(g);
+            }
             let (who, now) = self.current(g)?;
-            self.change(g, who, &now, p.items, format!("Wearing preset: {}", p.name));
+            let (items, msg) = if self.preset_clothing_only && self.has_identity_items(&now) {
+                (
+                    self.merge_preset_clothing_only(&now, &p.items),
+                    format!("Wearing preset (clothing only): {}", p.name),
+                )
+            } else {
+                (p.items, format!("Wearing preset: {}", p.name))
+            };
+            self.change(g, who, &now, items, msg);
             return Ok(());
         }
         // The player's own character is brought back rather than made anew.
         let lead = p.model == LEAD_MAN.hash() || p.model == LEAD_WOMAN.hash();
+        if self.other.is_none() && lead {
+            let lead_slot = if p.model == LEAD_MAN.hash() { 0 } else { 1 };
+            self.set_lead_redirect(g, lead_slot, None);
+        }
         if self.other.is_some() || !lead || !g.player_model_changed() {
             return self.become_npc(g, Model::from_hash(p.model), Some(p));
         }
         self.npc_job += 1;
+        self.npc_swapping = true;
         self.leave_previews(g);
-        g.restore_player_model()?;
+        if let Err(e) = g.restore_player_model() {
+            self.npc_swapping = false;
+            return Err(e);
+        }
         self.release_npc();
         let (this, job) = (self.this.clone(), self.npc_job);
         let mut p = Some(p);
@@ -596,6 +897,7 @@ impl Wardrobe {
             if w.npc_job != job {
                 return Ok(());
             }
+            w.npc_swapping = false;
             if g.player()?.model()?.hash() == p.model {
                 w.npc_arrived(g, Some(p))
             } else {
@@ -603,6 +905,190 @@ impl Wardrobe {
             }
         });
         Ok(())
+    }
+    /// Checks one protagonist ped (either the active player or the nearby non-played partner)
+    /// against its pinned preset and re-applies it if the outfit drifted (or swaps the active
+    /// player to the preset's custom ped model if pinned to a non-lead model such as an NPC).
+    /// Returns `true` if a restore or model-swap job was started.
+    fn try_restore_pin(&mut self, g: &Game<'_>, ped: &viper::Ped<'_>, model: Model, slot: usize, is_partner: bool) -> bool {
+        let path = self.preset_pins[slot].clone();
+        if path.is_empty() {
+            return false;
+        }
+        let Some(p) = self.preset(g, &path) else { return false };
+        let Ok(who) = ped.entity().handle() else { return false };
+        if self.last.as_ref().is_some_and(|(j, until)| j.who == who && g.now_ms() < *until) {
+            return false;
+        }
+        let Ok(o) = viper::appearance::Outfit::of(g, ped) else { return false };
+        let current_items = o.items(g);
+        o.release(g);
+        // Lead peds may report 0-1 items briefly while their default outfit streams in;
+        // natively redirected NPC peds can legitimately have 0 items until dressed.
+        let is_lead = model == LEAD_MAN || model == LEAD_WOMAN;
+        if is_lead && current_items.len() <= 1 {
+            return false;
+        }
+        // Custom ped model preset (e.g. an NPC like Vickie pinned to Lucia or Jason):
+        // keep the archetype redirect active so future save loads/switches spawn the protagonist
+        // natively with the NPC's mesh, and only fall back to a live swap if the current ped
+        // was already spawned before the redirect took effect.
+        if p.model != 0 && p.model != model.hash() {
+            if is_partner {
+                return false;
+            }
+            if self.pin_swapped_from == Some(who) {
+                return false;
+            }
+            // `set_player_model` requires being on foot; wait silently until the player exits.
+            if g.player().is_ok_and(|me| me.vehicle().is_ok_and(|v| v.is_some())) {
+                return false;
+            }
+            // Ensure the catalog is loaded so `npc_arrived` -> `change` can stream NPC clothing sets.
+            if self.load(g).is_err() {
+                return false;
+            }
+            let target_model = Model::from_hash(p.model);
+            self.set_lead_redirect(g, slot, Some(target_model));
+            self.pin_swapped_from = Some(who);
+            self.last_pin_apply = 6; // 6 * 1.5s = 9s cooldown while model streams
+            viper::log!("appearance: auto-applying custom model preset '{}' ({:016X})", p.name, p.model);
+            return self.become_npc(g, target_model, Some(p)).is_ok();
+        }
+        // Ensure the catalog is loaded before classifying clothing vs body/identity pieces.
+        if (p.model == 0 || self.preset_clothing_only) && self.load(g).is_err() {
+            return false;
+        }
+        let target = if p.model == 0 {
+            if self.preset_clothing_only {
+                self.merge_preset_clothing_only(&current_items, &p.items)
+            } else {
+                self.redress(&current_items, &p.items)
+            }
+        } else if self.preset_clothing_only && self.has_identity_items(&current_items) {
+            self.merge_preset_clothing_only(&current_items, &p.items)
+        } else {
+            p.items.clone()
+        };
+        if target.is_empty() {
+            return false;
+        }
+        let same = current_items.len() == target.len()
+            && target.iter().all(|t| current_items.iter().any(|c| c.hash == t.hash && c.variant == t.variant));
+        if same {
+            return false;
+        }
+        // Ensure the catalog is loaded before calling `change`.
+        if self.load(g).is_err() {
+            return false;
+        }
+        self.last_pin_apply = 3; // 3 * 1.5s = 4.5s cooldown
+        let msg = if is_partner {
+            format!("Restored partner preset: {}", p.name)
+        } else {
+            format!("Restored preset: {}", p.name)
+        };
+        self.change(g, who, &current_items, target, msg)
+    }
+
+    /// Background watcher: re-applies Jason's or Lucia's pinned preset (both active player and
+    /// nearby non-played partner ped) after character switches, partner calls, save loads, or
+    /// forced outfit changes — waiting until savegame loading and transitions have settled.
+    pub fn persist_tick(&mut self, g: &Game<'_>) {
+        // Track player ped stability first so savegame reloads always reset the settle timer
+        // and never run catalog scans, outfit changes, or model swaps mid-load.
+        let Ok(me) = g.player() else {
+            self.pin_seen_who = None;
+            self.pin_seen_since = 0;
+            self.pin_swapped_from = None;
+            return;
+        };
+        if !me.is_alive() {
+            self.pin_seen_who = None;
+            self.pin_seen_since = 0;
+            self.pin_swapped_from = None;
+            return;
+        }
+        let Ok(who) = me.entity().handle() else {
+            self.pin_seen_who = None;
+            self.pin_seen_since = 0;
+            return;
+        };
+        let pos_ok = me.position().is_ok_and(|p| {
+            p.x.is_finite()
+                && p.y.is_finite()
+                && p.z.is_finite()
+                && (p.x != 0.0 || p.y != 0.0 || p.z != 0.0)
+        });
+        if !pos_ok
+            || g.cutscene_active()
+            || g.cameras_rendering()
+            || viper::stats::is_saving(g)
+        {
+            self.pin_seen_who = None;
+            self.pin_seen_since = 0;
+            return;
+        }
+
+        let now = g.now_ms();
+        if self.pin_seen_who != Some(who) {
+            self.pin_seen_who = Some(who);
+            self.pin_seen_since = now;
+            return;
+        }
+        if now.saturating_sub(self.pin_seen_since) < PIN_SETTLE_MS {
+            return;
+        }
+
+        if self.menu_open
+            || self.busy.is_some()
+            || self.npc_swapping
+            || self.preview.is_some()
+            || self.other.is_some()
+        {
+            return;
+        }
+        self.read_presets(g);
+        self.sync_pin_redirects(g);
+        if self.preset_pins[0].is_empty() && self.preset_pins[1].is_empty() {
+            return;
+        }
+        if self.last_pin_apply > 0 {
+            self.last_pin_apply -= 1;
+            return;
+        }
+        let Ok(model) = me.model() else { return };
+        let Some(slot) = self.active_lead_slot(model) else { return };
+        self.last_lead_slot = slot;
+        // Switching to a different protagonist ped clears the prior auto-swap guard so
+        // switching back later re-applies the custom-model pin.
+        if self.pin_swapped_from.is_some_and(|prev| prev != who) {
+            self.pin_swapped_from = None;
+        }
+        if self.try_restore_pin(g, &me, model, slot, false) {
+            return;
+        }
+        // Also keep the non-played partner protagonist (e.g. when called while solo or after edits)
+        // in their pinned preset without waiting for a character switch.
+        let other_slot = 1 - slot;
+        if self.preset_pins[other_slot].is_empty() {
+            return;
+        }
+        let other_lead = if other_slot == 0 { LEAD_MAN } else { LEAD_WOMAN };
+        let other_model = self.lead_redirects[other_slot].unwrap_or(other_lead);
+        let me_handle = Some(who);
+        for ped in g.peds() {
+            if !ped.is_alive() {
+                continue;
+            }
+            if ped.entity().handle().ok() == me_handle {
+                continue;
+            }
+            if ped.model().ok() == Some(other_model) {
+                let _ = self.try_restore_pin(g, &ped, other_model, other_slot, true);
+                break;
+            }
+        }
     }
 }
 

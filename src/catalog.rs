@@ -535,6 +535,24 @@ fn record(m: &mut Mem, hash: u32) -> Option<usize> {
     None
 }
 
+/// The kind of a piece: its own, or the one it inherits.
+pub fn kind_of_piece(hash: u32) -> Option<u32> {
+    let mut m = Mem::default();
+    if !SITES.iter().all(|(rva, want)| m.get::<[u8; 7]>(game_addr(*rva)) == Some(*want)) {
+        return None;
+    }
+    let mut at = hash;
+    for _ in 0..8 {
+        let rec = record(&mut m, at)?;
+        match m.get::<u32>(rec + PIECE_KIND) {
+            Some(k) if k != 0 => return Some(k),
+            _ => {}
+        }
+        at = m.get::<u32>(rec + PARENT).filter(|h| *h != 0)?;
+    }
+    None
+}
+
 /// Test: where the style record that holds a piece's model id is (its own, or its parent's).
 pub fn style_record(hash: u32, variant: u32) -> Option<usize> {
     let mut m = Mem::default();

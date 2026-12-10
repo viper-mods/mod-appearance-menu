@@ -220,6 +220,14 @@
         <label class="switch"><input id="replace_same_place" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
       </div>
       <div class="toggle-row">
+        <div class="toggle-copy"><strong>Presets: Clothing Only (Keep Hair/Skin/Tattoos)</strong><span>Applying or auto-restoring a preset on the same character changes only clothes &amp; accessories, keeping current hair, skin, face, body, and tattoos</span></div>
+        <label class="switch"><input id="preset_clothing_only" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Leg holster takes the pistol</strong><span>With a leg holster on, a holstered pistol goes into it, whatever belt you wear</span></div>
+        <label class="switch"><input id="leg_holster_first" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
         <div class="toggle-copy"><strong>Show hair, body and unsorted pieces</strong><span>Pieces of a kind the mod doesn't know</span></div>
         <label class="switch"><input id="show_unsorted" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
       </div>
@@ -257,7 +265,7 @@
   </div>
 <script>
   const KEYS = { menu: "F8", restore: "none", rescan: "none", preset_1: "none", preset_2: "none", preset_3: "none", preset_4: "none", preset_5: "none" };
-  const FLAGS = { preview: true, wardrobe_screen: true, menu_camera: true, only_my_character: true, replace_same_place: true, show_unsorted: true, show_codes: true, notifications: false };
+  const FLAGS = { preview: true, wardrobe_screen: true, menu_camera: true, only_my_character: true, replace_same_place: true, preset_clothing_only: false, leg_holster_first: true, show_unsorted: true, show_codes: true, notifications: false };
   const SECONDS = 20, MAX_PRESETS = 20, MAX_BYTES = 3900, MAX_RESULTS = 60;
   const IDLE = "Changes apply the next time you start the game";
   const $ = (id) => document.getElementById(id);

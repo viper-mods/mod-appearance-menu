@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.1.1
+## v0.1.8
+
+- With a leg holster on, a holstered pistol now goes into it, whatever belt you wear. Before, some tactical belts without a holster of their own kept it floating at the hip. New setting "Leg holster takes the pistol" (on by default).
+
+## v0.1.1
 
 - Presets are now files in folders. There is no limit on how many, and each gets a name when you save it.
 - A preset always saves everything: the character, all clothes and the whole body. Your old presets are brought over.

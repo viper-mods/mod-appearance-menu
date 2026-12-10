@@ -1,0 +1,10 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "appearance-menu"
+dll = "viper_appearance_menu.dll"
+name = "Appearance Menu"
+description = "Browse and apply outfits, clothing slots, presets, and NPC models for Jason, Lucia, and partners. Custom NPC presets pinned to Auto Lucia / Auto Jason use native ARCHETYPE_MAP redirection so your protagonist identity stays 100% intact (switch wheel, weapons, money, car trunk, and garages all work natively). v0.1.7 adds a persisted Presets: Clothing Only (Keep Hair/Skin/Tattoos) toggle in the Presets menu & VIper launcher Settings so applying clothing presets never overwrites your current Hair, Facial Hair, Skin, Body, Makeup, Marks, or Tattoos! v0.1.8: with a leg holster on, a holstered pistol now goes into it, whatever belt you wear (setting: Leg holster takes the pistol)."
+license = "GPL-3.0-or-later"
+abi = 2
+upstream = "https://github.com/KucaMeow/viper-appearance-menu"
+ui = "viper_appearance_menu.ui.html"
+thumbnail = "docs/thumbnail.png"
