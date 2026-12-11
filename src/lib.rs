@@ -10,6 +10,7 @@ mod about;
 mod camera;
 mod catalog;
 mod copy;
+mod current;
 mod guard;
 mod holster;
 mod trace;
@@ -494,6 +495,8 @@ struct Job {
     who: ScriptHandle,
     items: Vec<Item>,
     what: String,
+    /// The preset being put on (its path), noted as the character's current preset once on.
+    preset: Option<String>,
 }
 
 #[derive(Clone)]
@@ -506,6 +509,8 @@ struct Preset {
     launcher: bool,
     /// Also the NPC: wearing it turns the player into that model.
     npc: bool,
+    /// Where it is (`folder/sub/name`, or `From the launcher/name`); empty when not known.
+    path: String,
 }
 
 /// How long Test pieces waits for the copies of the models to load.
@@ -651,6 +656,11 @@ struct Wardrobe {
     female: Option<bool>,
     /// The last change sent: the game takes a moment to show it.
     last: Option<(Job, u64)>,
+    /// Presets put on, for "Current preset" (see `current.rs`), and whether the file was read.
+    applied: Vec<current::Applied>,
+    applied_read: bool,
+    /// The preset "Current preset" opens.
+    current_path: Option<String>,
 }
 
 /// A section of the lists that is open in the menu.
@@ -711,6 +721,7 @@ const TREE_END: u32 = 120;
 /// What a row of the menu tree does.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Go {
+    Current,
     Presets,
     Npc,
     Clothes,
@@ -747,6 +758,7 @@ enum Go {
 type Branch = &'static [(Go, &'static str, &'static str)];
 
 const MAIN_ROWS: Branch = &[
+    (Go::Current, "Current preset", "The preset this character wears now, with its folder path."),
     (Go::Presets, "Presets", "Save your whole look under a name, in folders, and put it on again later."),
     (Go::Npc, "NPC", "Become any person or animal in the game, or go back to your own character."),
     (Go::Clothes, "Clothes", "See what you wear, take it off, and try on any clothes or accessories."),
@@ -1033,7 +1045,7 @@ fn parse_preset(line: &str, launcher: bool) -> Option<Preset> {
         })
         .collect();
     let npc = list.split(',').any(|i| i.trim() == "NPC");
-    (!name.is_empty() && (npc || !items.is_empty())).then_some(Preset { name, model, items, launcher, npc })
+    (!name.is_empty() && (npc || !items.is_empty())).then_some(Preset { name, model, items, launcher, npc, path: String::new() })
 }
 
 fn format_preset(p: &Preset) -> String {
@@ -1384,6 +1396,13 @@ impl Wardrobe {
 
     fn go(&mut self, g: &Game<'_>, menu: &mut Menu, go: Go, on: bool) -> Result<()> {
         match go {
+            Go::Current => match self.current_path.clone() {
+                Some(at) => self.open_preset(g, menu, &at),
+                None => {
+                    let p = self.folder_page(g, "", 0);
+                    menu.push(p);
+                }
+            },
             Go::Presets => {
                 let p = self.folder_page(g, "", 0);
                 menu.push(p);
@@ -1645,7 +1664,7 @@ impl Wardrobe {
         (self.last, self.npc_set) = (None, 0);
         let (who, now) = self.current(g)?;
         if let Some(p) = then.filter(|p| !p.items.is_empty()) {
-            self.change(g, who, &now, p.items, format!("Wearing preset: {}", p.name));
+            self.change_to(g, who, &now, p.items, format!("Wearing preset: {}", p.name), Some(p.path));
             return Ok(());
         }
         // NPCs made by VIper come without clothes.
@@ -1937,7 +1956,7 @@ impl Wardrobe {
         let id = self.next_id;
         let items = base.iter().copied().filter(|i| i.hash != item.hash).collect();
         self.preview = Some(Preview { who, base, list: Vec::new(), pos: 0, id });
-        if let Err(e) = self.dress(g, Job { who, items, what: "Hidden for a moment".into() }) {
+        if let Err(e) = self.dress(g, Job { who, items, what: "Hidden for a moment".into(), preset: None }) {
             self.preview = None;
             return Err(e);
         }
@@ -2204,7 +2223,7 @@ impl Wardrobe {
         if fast::is_loaded(ready.outfit) {
             return self.show(g, job, ready, asked);
         }
-        self.busy = Some(Job { who: job.who, items: ready.items.clone(), what: job.what.clone() });
+        self.busy = Some(Job { who: job.who, items: ready.items.clone(), what: job.what.clone(), preset: job.preset.clone() });
         let id = self.job;
         let this = self.this.clone();
         let o = ready.outfit;
@@ -2244,7 +2263,10 @@ impl Wardrobe {
         let _ = skipped;
         self.worn_by.retain(|w| w.0 != job.who && g.ped_from_handle(w.0).is_some());
         self.worn_by.push((job.who, ready.items.clone()));
-        let sent = Job { who: job.who, items: ready.items.clone(), what: job.what };
+        if let Some(path) = job.preset.as_deref() {
+            self.note_applied(g, job.who, path, &ready.items);
+        }
+        let sent = Job { who: job.who, items: ready.items.clone(), what: job.what, preset: None };
         let early = self.last.as_ref().is_some_and(|(_, until)| g.now_ms() + SETTLE_MS < until + SHOW_MS);
         self.busy = None;
         let id = self.job;
@@ -2364,10 +2386,16 @@ impl Wardrobe {
 
     /// Dresses the player for good (ends a preview). Says so if it can't.
     fn change(&mut self, g: &Game<'_>, who: ScriptHandle, old: &[Item], items: Vec<Item>, what: String) -> bool {
+        self.change_to(g, who, old, items, what, None)
+    }
+
+    /// [`Self::change`] that puts on a preset (`path`): noted as the current preset once on.
+    fn change_to(&mut self, g: &Game<'_>, who: ScriptHandle, old: &[Item], items: Vec<Item>, what: String, preset: Option<String>) -> bool {
         self.remember(who, old);
         self.forget_next(g);
         self.preview = None;
-        match self.dress(g, Job { who, items, what }) {
+        let preset = preset.filter(|p| !p.is_empty());
+        match self.dress(g, Job { who, items, what, preset }) {
             Ok(()) => true,
             Err(e) => {
                 say(g, &format!("Can't do this: {e}"));
@@ -2494,7 +2522,7 @@ impl Wardrobe {
         let Some(p) = self.preview.as_mut() else { return false };
         p.id = id;
         let (who, base, c) = (p.who, p.base.clone(), p.list[p.pos]);
-        let job = Job { who, items: self.with(&base, c), what: format!("Preview: {}", self.label(c)) };
+        let job = Job { who, items: self.with(&base, c), what: format!("Preview: {}", self.label(c)), preset: None };
         if let Err(e) = self.dress(g, job) {
             self.preview = None;
             say(g, &format!("Can't do this: {e}"));
@@ -3062,7 +3090,7 @@ impl Wardrobe {
     fn end_preview(&mut self, g: &Game<'_>, why: &str) {
         self.forget_next(g);
         let Some(p) = self.preview.take() else { return };
-        if let Err(e) = self.dress(g, Job { who: p.who, items: p.base, what: why.to_string() }) {
+        if let Err(e) = self.dress(g, Job { who: p.who, items: p.base, what: why.to_string(), preset: None }) {
             say(g, &format!("{why}, but your clothes can't be put back: {e}"));
         }
     }
@@ -3219,7 +3247,14 @@ impl MenuHandler for Wardrobe {
         self.refresh(g, false);
         self.read_presets(g);
         let name = self.other_name(g);
-        Ok(self.branch_page(MAIN, name.unwrap_or("Appearance")))
+        let mut page = self.branch_page(MAIN, name.unwrap_or("Appearance"));
+        let (detail, what, path) = self.status_text(g);
+        self.current_path = path;
+        if let Some(r) = page.rows.iter_mut().zip(MAIN_ROWS).find(|(_, b)| b.0 == Go::Current).map(|(r, _)| r) {
+            r.detail = detail;
+            r.description = what;
+        }
+        Ok(page)
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {

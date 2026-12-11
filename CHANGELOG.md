@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.11
+
+- **Current preset**: the top row of the menu (and of the Presets page) shows which preset the character wears now, with its whole folder path (for example `female peds / woman worker / 054 / 06`). Choose it to open that preset.
+- It stays right after Wear, a preset hotkey, a kept preset coming back, a character switch and a save load: the mod compares what the character wears with the presets it put on, so it also knows the preset after the game restarts. If you change a piece afterwards it says "(changed)"; when no preset is on, it says "none" and names the last preset this character wore.
+- A preset's page says "wearing now" next to Wear when it is the one on.
+
 ## v0.1.10
 
 - Presets kept for a character ("Persist for character") work again as before: they are put on right after a save loads, completely, chains and other NPC clothes included.

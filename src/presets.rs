@@ -42,6 +42,8 @@ pub const LEVELS: u32 = 20;
 /// What a row of a folder's page does.
 #[derive(Clone)]
 pub enum To {
+    /// "Current preset": opens the preset the character wears (`None`: there is none).
+    Current(Option<String>),
     Save,
     NewFolder,
     ToggleClothingOnly,
@@ -256,6 +258,7 @@ impl Wardrobe {
 
     /// Hotkeys and character pins follow a preset or a folder that moved (`None`: deleted).
     fn follow(&mut self, g: &Game<'_>, from: &str, to: Option<&str>) {
+        self.applied_follow(g, from, to);
         let mut changed_keys = false;
         for k in &mut self.preset_keys {
             let rest = if k == from { Some("") } else { k.strip_prefix(from).filter(|r| r.starts_with('/')) };
@@ -372,9 +375,32 @@ impl Wardrobe {
     }
 
     fn preset(&self, g: &Game<'_>, path: &str) -> Option<Preset> {
-        match path.strip_prefix(LAUNCHER).and_then(|p| p.strip_prefix('/')) {
+        let mut p = match path.strip_prefix(LAUNCHER).and_then(|p| p.strip_prefix('/')) {
             Some(n) => self.presets.iter().find(|p| p.name == n).cloned(),
             None => read(g, path),
+        }?;
+        p.path = path.to_string();
+        Some(p)
+    }
+
+    /// The "Current preset" row on the top of the Presets page.
+    fn current_row(&mut self, g: &Game<'_>) -> (Row, To) {
+        let (detail, what, path) = self.status_text(g);
+        (Row::submenu("Current preset").detail(detail).description(what), To::Current(path))
+    }
+
+    /// Opens the preset `at` (with its folder's page under it).
+    pub(crate) fn open_preset(&mut self, g: &Game<'_>, menu: &mut Menu, at: &str) {
+        if self.preset(g, at).is_none() {
+            say(g, "This preset is gone (moved or deleted outside the menu)");
+            return;
+        }
+        let folder = if at.starts_with(LAUNCHER) { LAUNCHER } else { parent(at) };
+        let p = self.folder_page(g, folder, 0);
+        menu.push(p);
+        self.preset_open = at.to_string();
+        if let Some(p) = self.preset_page(g) {
+            menu.push(p);
         }
     }
 
@@ -462,7 +488,12 @@ impl Wardrobe {
 
     /// The page of a folder.
     pub fn folder_page(&mut self, g: &Game<'_>, path: &str, level: usize) -> Page {
-        let (rows, to) = self.folder_rows(g, path, "");
+        let (mut rows, mut to) = self.folder_rows(g, path, "");
+        if path.is_empty() {
+            let (r, t) = self.current_row(g);
+            rows.insert(0, r);
+            to.insert(0, t);
+        }
         self.levels.truncate(level);
         self.levels.push(Level { path: path.to_string(), rows: to });
         self.delete_asked = false;
@@ -474,7 +505,12 @@ impl Wardrobe {
     pub fn folder_search(&mut self, g: &Game<'_>, menu: &mut Menu, level: usize, text: &str) {
         self.levels.truncate(level + 1);
         let Some(path) = self.levels.get(level).map(|l| l.path.clone()) else { return };
-        let (rows, to) = self.folder_rows(g, &path, text);
+        let (mut rows, mut to) = self.folder_rows(g, &path, text);
+        if path.is_empty() && text.trim().is_empty() {
+            let (r, t) = self.current_row(g);
+            rows.insert(0, r);
+            to.insert(0, t);
+        }
         self.levels[level].rows = to;
         self.delete_asked = false;
         if let Some(p) = menu.page_mut() {
@@ -492,6 +528,14 @@ impl Wardrobe {
         let (path, to) = (l.path.clone(), l.rows.get(row).cloned().unwrap_or(To::Nothing));
         let asked = core::mem::take(&mut self.delete_asked);
         match to {
+            To::Current(Some(at)) => {
+                self.preset_open = at;
+                match self.preset_page(g) {
+                    Some(p) => menu.push(p),
+                    None => say(g, "This preset is gone (moved or deleted outside the menu)"),
+                }
+            }
+            To::Current(None) => {}
             To::Folder(_) if level + 1 >= LEVELS as usize => say(g, "Folders can't go deeper"),
             To::Folder(at) => {
                 let p = self.folder_page(g, &at, level + 1);
@@ -589,11 +633,13 @@ impl Wardrobe {
     }
 
     /// Saves everything the player looks like now.
-    fn save_to(&self, g: &Game<'_>, path: &str) -> Result<()> {
+    fn save_to(&mut self, g: &Game<'_>, path: &str) -> Result<()> {
         let model = self.subject(g)?.model()?.hash();
-        let items = self.current(g)?.1;
+        let (who, items) = self.current(g)?;
         let name = last(path).to_string();
-        write(g, path, &Preset { name, model, items, launcher: false, npc: true })?;
+        write(g, path, &Preset { name, model, items: items.clone(), launcher: false, npc: true, path: String::new() })?;
+        // The character wears it now.
+        self.note_applied(g, who, path, &items);
         say(g, &format!("Preset saved: {}", last(path)));
         Ok(())
     }
@@ -652,7 +698,8 @@ impl Wardrobe {
         })
     }
 
-    fn preset_page(&self, g: &Game<'_>) -> Option<Page> {
+    fn preset_page(&mut self, g: &Game<'_>) -> Option<Page> {
+        let wearing = matches!(self.preset_status(g), crate::current::Status::On(ref c) if *c == self.preset_open);
         let at = &self.preset_open;
         let p = self.preset(g, at)?;
         let wear = if p.launcher {
@@ -665,7 +712,9 @@ impl Wardrobe {
         let key = self.preset_keys.iter().position(|k| k == at).map_or(String::from("none"), |i| format!("Wear Preset {}", i + 1));
         let pin = self.pin_label(at);
         let mut rows = alloc::vec![
-            Row::action("Wear").detail(format!("{} pieces", p.items.len())).description(wear),
+            Row::action("Wear")
+                .detail(if wearing { format!("{} pieces, wearing now", p.items.len()) } else { format!("{} pieces", p.items.len()) })
+                .description(wear),
             Row::action("Hotkey").detail(key).description("Choose to go through the five preset hotkeys. The keys themselves are set in the launcher."),
             Row::action("Persist for character").detail(pin).description("Auto-reapplies this preset for Jason or Lucia across character switches, save loads, and forced outfit changes."),
         ];
@@ -855,7 +904,7 @@ impl Wardrobe {
             } else {
                 self.redress(&now, &p.items)
             };
-            self.change(g, who, &now, items, format!("Wearing preset: {}", p.name));
+            self.change_to(g, who, &now, items, format!("Wearing preset: {}", p.name), Some(p.path.clone()));
             return Ok(());
         }
         if p.model == model {
@@ -872,7 +921,7 @@ impl Wardrobe {
             } else {
                 (p.items, format!("Wearing preset: {}", p.name))
             };
-            self.change(g, who, &now, items, msg);
+            self.change_to(g, who, &now, items, msg, Some(p.path.clone()));
             return Ok(());
         }
         // The player's own character is brought back rather than made anew.
@@ -999,6 +1048,8 @@ impl Wardrobe {
         let same = current_items.len() == want.len()
             && want.iter().all(|t| current_items.iter().any(|c| c.hash == t.hash && c.variant == t.variant));
         if same {
+            // Already on (the save kept it, or it was put on before): that is the current preset.
+            self.note_if_new(g, who, &path, &current_items);
             return false;
         }
         // Ensure the catalog is loaded before calling `change`.
@@ -1011,7 +1062,7 @@ impl Wardrobe {
         } else {
             format!("Restored preset: {}", p.name)
         };
-        self.change(g, who, &current_items, target, msg)
+        self.change_to(g, who, &current_items, target, msg, Some(path))
     }
 
     /// Background watcher: re-applies Jason's or Lucia's pinned preset (both active player and
