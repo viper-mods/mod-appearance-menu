@@ -734,6 +734,7 @@ impl Wardrobe {
                 self.redirects_suppressed = false;
                 self.sync_pin_redirects(g);
                 self.pin_swapped_from = None;
+                self.pin_paused_for = None;
                 self.last_pin_apply = 0;
                 let pin = self.pin_label(&at);
                 let is_custom = p_model != 0 && p_model != LEAD_MAN.hash() && p_model != LEAD_WOMAN.hash();
@@ -848,6 +849,7 @@ impl Wardrobe {
         if p.model == 0 {
             let _ = self.load(g);
             let (who, now) = self.current(g)?;
+            self.pause_pin_for_wear(g, who, model, &p);
             let items = if self.preset_clothing_only {
                 self.merge_preset_clothing_only(&now, &p.items)
             } else {
@@ -861,6 +863,7 @@ impl Wardrobe {
                 let _ = self.load(g);
             }
             let (who, now) = self.current(g)?;
+            self.pause_pin_for_wear(g, who, model, &p);
             let (items, msg) = if self.preset_clothing_only && self.has_identity_items(&now) {
                 (
                     self.merge_preset_clothing_only(&now, &p.items),
@@ -906,6 +909,18 @@ impl Wardrobe {
         });
         Ok(())
     }
+    /// Wear (or a preset hotkey) on a character with another preset pinned: what the player chose
+    /// stays on until the character changes (a switch or a save load); then the pin applies again.
+    fn pause_pin_for_wear(&mut self, g: &Game<'_>, who: ScriptHandle, model: u64, p: &Preset) {
+        let Some(slot) = self.active_lead_slot(Model::from_hash(model)) else { return };
+        let pinned = self.preset_pins[slot].clone();
+        if pinned.is_empty() {
+            return;
+        }
+        let same = self.preset(g, &pinned).is_some_and(|q| q.model == p.model && q.items == p.items);
+        self.pin_paused_for = (!same).then_some(who);
+    }
+
     /// Checks one protagonist ped (either the active player or the nearby non-played partner)
     /// against its pinned preset and re-applies it if the outfit drifted (or swaps the active
     /// player to the preset's custom ped model if pinned to a non-lead model such as an NPC).
@@ -917,6 +932,9 @@ impl Wardrobe {
         }
         let Some(p) = self.preset(g, &path) else { return false };
         let Ok(who) = ped.entity().handle() else { return false };
+        if self.pin_paused_for == Some(who) {
+            return false;
+        }
         if self.last.as_ref().is_some_and(|(j, until)| j.who == who && g.now_ms() < *until) {
             return false;
         }
@@ -973,8 +991,13 @@ impl Wardrobe {
         if target.is_empty() {
             return false;
         }
-        let same = current_items.len() == target.len()
-            && target.iter().all(|t| current_items.iter().any(|c| c.hash == t.hash && c.variant == t.variant));
+        // Pieces the game refused when this ped was last dressed can't be put on: a ped wearing
+        // all the rest already wears the preset. (Counting them made the restore run again and
+        // again, every few seconds, over anything else put on.)
+        let refused: &[viper::appearance::Item] = self.refused.iter().find(|r| r.0 == who).map_or(&[], |r| r.1.as_slice());
+        let want: Vec<viper::appearance::Item> = target.iter().copied().filter(|t| !refused.contains(t)).collect();
+        let same = current_items.len() == want.len()
+            && want.iter().all(|t| current_items.iter().any(|c| c.hash == t.hash && c.variant == t.variant));
         if same {
             return false;
         }
@@ -1032,6 +1055,10 @@ impl Wardrobe {
 
         let now = g.now_ms();
         if self.pin_seen_who != Some(who) {
+            if self.pin_seen_who.is_some() {
+                // Another character (or the same one after a save load): pins apply again.
+                self.pin_paused_for = None;
+            }
             self.pin_seen_who = Some(who);
             self.pin_seen_since = now;
             return;

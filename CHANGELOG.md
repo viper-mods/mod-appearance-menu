@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.10
+
+- Presets kept for a character ("Persist for character") work again as before: they are put on right after a save loads, completely, chains and other NPC clothes included.
+- "Wear" on a preset no longer waits 12 seconds for clothing sets the game has let go of. Before, a change could wait that long and then come without some pieces, because the game had let go of clothing sets the mod still counted as asked for; the mod now asks for them again.
+- A kept preset with a piece the game won't put on is no longer put on again every few seconds.
+- "Wear" (or a preset hotkey) on a character with another preset kept stays on until you switch characters or load a save; then the kept preset comes back.
+- Built on the newest VIper.
+
 ## v0.1.9
 
 - Rebuilt by the VIper store's CI from the same source; no functional change.

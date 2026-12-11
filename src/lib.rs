@@ -605,6 +605,12 @@ struct Wardrobe {
     cache: Option<sets::Cache>,
     /// Requests for the sets that worn pieces come from.
     holds: BTreeMap<usize, u16>,
+    /// When each request in `holds` was made. The game can let go of a request (a save loads, the
+    /// character changes): the word then never reads as loaded, so one that is still not loaded
+    /// after [`SET_STALE_MS`] is made again.
+    held_at: BTreeMap<usize, u64>,
+    /// The pieces the game refused the last time each ped was dressed.
+    refused: Vec<(ScriptHandle, Vec<Item>)>,
     /// Outfits streamed in for what the player may choose next, and those still waiting for a set.
     prepared: Vec<fast::Ready>,
     expecting: Vec<Vec<Item>>,
@@ -629,6 +635,9 @@ struct Wardrobe {
     /// Requests for the own sets of others, and what everyone dressed here wears.
     other_sets: Vec<u16>,
     worn_by: Vec<(ScriptHandle, Vec<Item>)>,
+    /// A ped whose pinned preset waits while it wears what the player chose with Wear (or a
+    /// preset hotkey); until it changes (a character switch or a save load).
+    pin_paused_for: Option<ScriptHandle>,
     /// Everyone else who was dressed: what they wore before, and now.
     others: Vec<other::Dressed>,
     other_job: u64,
@@ -904,6 +913,8 @@ fn under(at: &str, place: &str) -> bool {
 
 /// How long a piece's clothing set may take to load.
 const SET_LOAD_MS: u64 = 12_000;
+/// A set request not loaded after this long is asked for again: the game may have dropped it.
+const SET_STALE_MS: u64 = 2_500;
 /// How long an NPC's model may take to load.
 const NPC_LOAD_MS: u64 = 12_000;
 /// How long an outfit may take to stream in.
@@ -2057,7 +2068,7 @@ impl Wardrobe {
         self.job += 1;
         self.busy = None;
         let id = self.job;
-        let wait = self.hold_sets(&job.items);
+        let wait = self.hold_sets(g.now_ms(), &job.items);
         let hashes: Vec<u32> =
             job.items.iter().filter(|i| self.source_of(i.hash).is_some()).map(|i| i.hash).collect();
         if wait.is_empty() && (hashes.is_empty() || catalog::lists(&hashes)) {
@@ -2090,18 +2101,32 @@ impl Wardrobe {
     }
 
     /// Asks for the sets these pieces come from. Returns the requests to wait for.
-    fn hold_sets(&mut self, items: &[Item]) -> Vec<u16> {
+    pub(crate) fn hold_sets(&mut self, now: u64, items: &[Item]) -> Vec<u16> {
         let sources: BTreeSet<usize> = items.iter().filter_map(|i| self.source_of(i.hash)).collect();
         let mut wait = Vec::new();
         for s in sources {
             self.uses += 1;
             self.used.insert(s, self.uses);
+            // A request the game let go of never loads, or reads as loaded while its pieces are
+            // gone from the list: ask again. The old one goes first: asked again while it is still
+            // held, the game hands back the same request, which letting go of the old one ends.
+            if let Some(&old) = self.holds.get(&s) {
+                let since = self.held_at.get(&s).copied().unwrap_or(0);
+                let mine: Vec<u32> = items.iter().filter(|i| self.source_of(i.hash) == Some(s)).map(|i| i.hash).collect();
+                if now.saturating_sub(since) >= SET_STALE_MS && !(sets::ready(old) && catalog::lists(&mine)) {
+                    viper::log!("appearance: set {s} is not in after {} ms; asking again", now.saturating_sub(since));
+                    sets::stop(old);
+                    self.holds.remove(&s);
+                    self.held_at.remove(&s);
+                }
+            }
             if !self.holds.contains_key(&s) {
                 let Some(word) = self.cache.as_ref().and_then(|c| c.sources.get(s)).and_then(|s| sets::start(*s)) else {
                     viper::log!("appearance: the game refused set {s}");
                     continue;
                 };
                 self.holds.insert(s, word);
+                self.held_at.insert(s, now);
             }
             // Also a request made earlier that isn't done yet.
             wait.extend(self.holds.get(&s).copied().filter(|w| !sets::ready(*w)));
@@ -2139,10 +2164,12 @@ impl Wardrobe {
             }
             kept
         });
+        let holds = &self.holds;
+        self.held_at.retain(|s, _| holds.contains_key(s));
     }
 
     /// Asks early for the sets of the pieces around the previewed one.
-    fn wide_hold(&mut self) {
+    fn wide_hold(&mut self, now: u64) {
         let Some(p) = self.preview.as_ref() else { return };
         let n = p.list.len();
         let hash = |c: Choice| match c {
@@ -2151,7 +2178,7 @@ impl Wardrobe {
         };
         let near: Vec<Item> =
             (1..=10).chain((n.saturating_sub(4))..n).filter_map(|s| hash(p.list[(p.pos + s) % n])).collect();
-        self.hold_sets(&near);
+        self.hold_sets(now, &near);
         self.near = near;
     }
 
@@ -2168,6 +2195,11 @@ impl Wardrobe {
         let skipped = ready.want.len() - ready.items.len();
         if skipped > 0 {
             viper::log!("appearance: {skipped} of {} pieces refused", ready.want.len());
+        }
+        self.refused.retain(|r| r.0 != job.who && g.ped_from_handle(r.0).is_some());
+        let refused: Vec<Item> = ready.want.iter().copied().filter(|i| !ready.items.contains(i)).collect();
+        if !refused.is_empty() {
+            self.refused.push((job.who, refused));
         }
         if fast::is_loaded(ready.outfit) {
             return self.show(g, job, ready, asked);
@@ -2299,7 +2331,7 @@ impl Wardrobe {
             if self.prepared.iter().any(|r| r.want == want) {
                 continue;
             }
-            self.hold_sets(&want);
+            self.hold_sets(g.now_ms(), &want);
             let sources: BTreeSet<usize> = want.iter().filter_map(|i| self.source_of(i.hash)).collect();
             let words: Vec<u16> = sources.iter().filter_map(|s| self.holds.get(s).copied()).collect();
             let hashes: Vec<u32> =
@@ -2469,7 +2501,7 @@ impl Wardrobe {
             return false;
         }
         self.custom_shape(g);
-        self.wide_hold();
+        self.wide_hold(g.now_ms());
         if self.shop.is_some() {
             // No hurry on the wardrobe screen.
             return true;

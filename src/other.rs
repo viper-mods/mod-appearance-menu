@@ -369,7 +369,7 @@ impl Wardrobe {
     }
 
     fn dress_other(&mut self, g: &Game<'_>, who: ScriptHandle, items: Vec<Item>) {
-        let wait = self.hold_sets(&items);
+        let wait = self.hold_sets(g.now_ms(), &items);
         let hashes: Vec<u32> =
             items.iter().filter(|i| self.source_of(i.hash).is_some()).map(|i| i.hash).collect();
         let all_in = move |_: &Game<'_>| wait.iter().all(|w| sets::ready(*w)) && catalog::lists(&hashes);
