@@ -763,6 +763,7 @@ enum Go {
     BodyWorn,
     OwnBody,
     BodyAll,
+    BodyShape,
     Random,
     People,
     Animals,
@@ -803,6 +804,7 @@ const CLOTHES_ROWS: Branch = &[
 ];
 const BODY_ROWS: Branch = &[
     (Go::BodyWorn, "On this body now", "Every part this body is made of. Choose one to swap, restyle, hide or name it."),
+    (Go::BodyShape, "Body shape", "Every region (hips, chest, belly, butt, arms, legs, neck...) with each of its settings (weight, width, muscle, volume, spacing, lift, height) and all the game's presets for it."),
     (Go::OwnBody, "Parts that fit", "Only the kinds of parts this body has now, and only those made for a man or a woman, whichever you are."),
     (Go::BodyAll, "All body parts", "Every body part in the game. Parts made for another body may look wrong or not show."),
 ];
@@ -974,6 +976,8 @@ const LABEL_FILE: &str = "custom_names.txt";
 const FLASH_MS: u64 = 2500;
 const UNNAMED: &str = "Unnamed";
 const UNNAMED_BODY: &str = "Unnamed";
+/// The section of the game's body shape presets: one kind per region and setting ("Hips / Weight width").
+const BODY_SHAPE: &str = "Body shape";
 
 /// Not part of a change of clothes: hair, body, nails, piercings.
 fn is_body(s: Slot) -> bool {
@@ -1359,7 +1363,8 @@ impl Wardrobe {
                 return p.body;
             }
             Group::OwnClothes => return !p.body && self.same_sex(p),
-            Group::OwnBody => return p.body && self.own.contains(&p.kind_hash) && self.same_sex(p),
+            // Body shape presets fit every body: they are listed even when the body wears none yet.
+            Group::OwnBody => return p.body && (self.own.contains(&p.kind_hash) || under(p.kind, BODY_SHAPE)) && self.same_sex(p),
             Group::All => !p.body,
             Group::Components => !p.body && !accessory,
             Group::Props => !p.body && accessory,
@@ -1470,6 +1475,7 @@ impl Wardrobe {
                 menu.push(page(IDS, "By ID", rows));
             }
             Go::BodyAll => menu.push(self.tree_page(g, Group::Body, "", 0, "Body parts")),
+            Go::BodyShape => menu.push(self.tree_page(g, Group::Body, BODY_SHAPE, 0, BODY_SHAPE)),
             Go::Random => {
                 self.list_npcs(g);
                 let all = (0..self.npcs.len()).collect();
@@ -1828,6 +1834,7 @@ impl Wardrobe {
 
     fn list_rows(&mut self, g: &Game<'_>, query: &str) -> Vec<Row> {
         let me = self.me(g);
+        let on: BTreeSet<u32> = self.current(g).map(|(_, items)| items.iter().map(|i| i.hash).collect()).unwrap_or_default();
         self.shown = (0..self.pieces.len())
             .filter(|&i| {
                 let p = &self.pieces[i];
@@ -1848,6 +1855,7 @@ impl Wardrobe {
                 let row = if n > 1 { Row::submenu(label) } else { Row::action(label) };
                 let row = if p.body { row.description("Part of the body: taking it off removes part of the character.") } else { row };
                 let detail = if n > 1 { format!("{} {n} styles", p.who.text()) } else { p.who.text().to_string() };
+                let detail = if on.contains(&p.hash) { format!("on now {detail}") } else { detail };
                 let code = self.code(p.hash, &p.raw);
                 let row = row.detail(detail.trim());
                 if row.description.is_empty() { row.description(code) } else { row }
@@ -2477,10 +2485,18 @@ impl Wardrobe {
     fn redress(&self, base: &[Item], extra: &[Item]) -> Vec<Item> {
         // A hair or make-up set leaves the clothes on.
         let clothes = extra.iter().any(|i| !is_body(self.slot_of(i.hash)));
+        // A body part of `extra` replaces the body's part of the same kind (one hips width, one
+        // chest volume...), as choosing it from a list does.
+        let body_kind = |hash: u32| self.by_hash.get(&hash).map(|&k| &self.pieces[k]).filter(|p| p.body).map(|p| p.kind_hash);
+        let taken: BTreeSet<u32> = extra.iter().filter_map(|e| body_kind(e.hash)).collect();
         let mut out: Vec<Item> = base
             .iter()
             .copied()
-            .filter(|i| !(clothes && !is_body(self.slot_of(i.hash))) && !extra.iter().any(|e| e.hash == i.hash))
+            .filter(|i| {
+                !(clothes && !is_body(self.slot_of(i.hash)))
+                    && !extra.iter().any(|e| e.hash == i.hash)
+                    && !body_kind(i.hash).is_some_and(|k| taken.contains(&k))
+            })
             .collect();
         out.extend_from_slice(extra);
         out
@@ -3421,6 +3437,43 @@ impl MenuHandler for Wardrobe {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    fn piece(hash: u32, kind_hash: u32, body: bool, slot: Slot) -> Piece {
+        Piece {
+            hash,
+            label: String::new(),
+            raw: String::new(),
+            haystack: String::new(),
+            kind: if body { "Body shape / Hips / Weight width" } else { "Tops / T-shirts" },
+            kind_hash,
+            slot,
+            ty: String::new(),
+            who: Who::Anyone,
+            variants: vec![0],
+            look: Vec::new(),
+            body,
+            source: None,
+        }
+    }
+
+    #[test]
+    fn preset_body_shape_replaces_the_same_setting() {
+        const HIPS: u32 = 0x6DD0_C267;
+        const CHEST: u32 = 0x7BEA_1930;
+        let mut w = Wardrobe::default();
+        w.pieces = vec![
+            piece(1, HIPS, true, Slot::Body),
+            piece(2, HIPS, true, Slot::Body),
+            piece(3, CHEST, true, Slot::Body),
+            piece(4, 0x1234, false, Slot::Top),
+        ];
+        w.by_hash = w.pieces.iter().enumerate().map(|(i, p)| (p.hash, i)).collect();
+        let it = |hash| Item { hash, variant: 0 };
+        // The body has hips preset 1 and chest preset 3; the preset brings hips preset 2.
+        let out = w.redress(&[it(1), it(3), it(4)], &[it(2)]);
+        let hashes: Vec<u32> = out.iter().map(|i| i.hash).collect();
+        assert_eq!(hashes, vec![3, 4, 2]);
+    }
 
     #[test]
     fn identity_sections_exclude_hair_skin_face_body_makeup_tattoos() {

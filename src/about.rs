@@ -22,7 +22,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("Custom", "Kinds you gave your own name."),
     ("Unnamed", "Kinds the mod knows nothing about. Try one on and give it a name."),
     ("Body parts", "The body itself: head, eyes, teeth, upper and lower body, nails, nipples, genitals."),
-    ("Body shape", "How big or muscular each part of the body is. Each entry is one size of that part."),
+    ("Body shape", "The game's own body proportions: each region (hips, chest, belly, butt, arms, legs, neck) has its settings (weight, width, muscle, volume, spacing, lift, height), each with all the game's presets for it. One preset per setting: choosing another replaces it, and presets save them."),
     ("Hair", "Hair on the head, face and body. The style and the color of the same hair are side by side."),
     ("Makeup", "Makeup for the face, eyes, lips and body."),
     ("Skin", "Skin tone, tan, freckles, dirt, water and other layers on the skin."),

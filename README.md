@@ -20,7 +20,7 @@ A mod for the [VIper](https://viper-mods.com/) launcher.
 | | |
 | --- | --- |
 | 👕 **Clothes** | Any clothes and accessories the mod can list, sorted by kind. Search by name, color or ID. Ready-made outfits too. |
-| 🧍 **Body editor** | Hair, face, skin, makeup, tattoos, body shape and more. The shape and color of one part are side by side. |
+| 🧍 **Body editor** | Hair, face, skin, makeup, tattoos, body shape and more. The shape and color of one part are side by side. **Body shape** has every region (hips, chest, belly, arms, legs...) with each setting (weight, width, muscle, volume, spacing, lift, height) and all the game's presets for it. |
 | 🪞 **Wardrobe screen** | Pick a piece, then its style, with a camera on the part you change. Turn your character and zoom in. |
 | 🎭 **Become someone else** | Play as people and animals, or let the mod pick a random one. As an animal, the attack button bites or mauls whoever is in front of you. |
 | 💾 **Presets** | Save your whole look under a name: character, clothes and body. Sort presets into folders and bind up to five to keys. |

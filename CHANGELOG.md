@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.13
+
+- **Body shape**: a new row in the Body editor opens the game's own body proportions directly. Every region (hips, chest, belly, butt, back, shoulders, neck, upper arms, forearms, thighs, calves, the whole body) has its settings, each with all the game's presets for it: for example Hips has Weight width (21), Muscle width (6) and Height (11); Chest has Weight, Volume, Spacing and Lift (21 each), Muscle (6) and Height (11).
+- One preset per setting: choosing another replaces the one on, and the list marks the one the body has "on now". Settings of different regions add up.
+- "Parts that fit" now lists every body shape setting, not only those the body already has.
+- The game's own save does not keep these shapes (nor any body part the mod puts on): after a save loads, the body is the one the game saved. To keep a body, save it as a preset and choose "Persist for character": it is put back right after the save loads.
+- Presets made for any character (not tied to one model) put their body shape back correctly: before, a preset's hips or chest preset was added next to the one the body already had instead of replacing it. Presets you saved keep working as they are.
+
 ## v0.1.12
 
 - **Animals can attack.** As an animal (NPC > Animals), the attack button (right trigger / left mouse button) now bites, claws or mauls the person or animal in front of you. Before, it did nothing: the game gives a player animal no attack of its own, and people only ran away.
