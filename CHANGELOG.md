@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.12
+
+- **Animals can attack.** As an animal (NPC > Animals), the attack button (right trigger / left mouse button) now bites, claws or mauls the person or animal in front of you. Before, it did nothing: the game gives a player animal no attack of its own, and people only ran away.
+- How hard depends on the animal: a bear, big cat, alligator, crocodile, shark or boar downs a person in two hits; a dog, coyote, fox, deer, horse or monkey in four or five; a venomous snake bites hard but slowly; a cat, rat, bird or other small animal only nips. The game plays its own hit reactions, knock-downs and deaths, and counts them as yours.
+- New setting "Animals can attack" (on by default) and an optional extra key "Animal Attack" in the launcher.
+
 ## v0.1.11
 
 - **Current preset**: the top row of the menu (and of the Presets page) shows which preset the character wears now, with its whole folder path (for example `female peds / woman worker / 054 / 06`). Choose it to open that preset.

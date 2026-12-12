@@ -7,6 +7,7 @@
 extern crate alloc;
 
 mod about;
+mod animal;
 mod camera;
 mod catalog;
 mod copy;
@@ -101,6 +102,28 @@ fn register(m: &mut Mod) {
                 let plan = leg.borrow_mut().tick(g);
                 if let Some(plan) = plan {
                     holster::run(g, leg.clone(), plan);
+                }
+                Ok(Flow::Continue)
+            });
+            Ok(())
+        });
+    }
+    // Attacking as an animal (see animal.rs): the attack button, or the `animal_attack` key.
+    if m.setting_bool("animals_attack").unwrap_or(true) {
+        let attacks = Rc::new(RefCell::new(animal::Attacks::default()));
+        let queue = attacks.clone();
+        m.unbound_action("animal_attack", move |_| {
+            queue.borrow_mut().queued = true;
+            Ok(())
+        });
+        let w = wardrobe.clone();
+        m.on_start(move |g| {
+            let attacks = attacks.clone();
+            let w = w.clone();
+            g.every(0, move |g| {
+                let blocked = w.try_borrow().map_or(true, |w| w.menu_open);
+                if let Err(e) = attacks.borrow_mut().tick(g, blocked) {
+                    viper::log!("animal attack: {e:?}");
                 }
                 Ok(Flow::Continue)
             });

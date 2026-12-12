@@ -22,7 +22,7 @@ A mod for the [VIper](https://viper-mods.com/) launcher.
 | 👕 **Clothes** | Any clothes and accessories the mod can list, sorted by kind. Search by name, color or ID. Ready-made outfits too. |
 | 🧍 **Body editor** | Hair, face, skin, makeup, tattoos, body shape and more. The shape and color of one part are side by side. |
 | 🪞 **Wardrobe screen** | Pick a piece, then its style, with a camera on the part you change. Turn your character and zoom in. |
-| 🎭 **Become someone else** | Play as people and animals, or let the mod pick a random one. |
+| 🎭 **Become someone else** | Play as people and animals, or let the mod pick a random one. As an animal, the attack button bites or mauls whoever is in front of you. |
 | 💾 **Presets** | Save your whole look under a name: character, clothes and body. Sort presets into folders and bind up to five to keys. |
 | 👥 **Dress other people** | Focus on somebody and press <kbd>F8</kbd>: the same menu, for them. Change how they look or replace them. |
 | 📁 **Custom models** | Give pieces your own names and sort them in folders. In development on this branch: your own 3D shapes and pictures on worn pieces, see [docs/custom-models](docs/custom-models/README.md). |

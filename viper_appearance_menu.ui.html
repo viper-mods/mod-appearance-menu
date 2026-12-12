@@ -228,6 +228,10 @@
         <label class="switch"><input id="leg_holster_first" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
       </div>
       <div class="toggle-row">
+        <div class="toggle-copy"><strong>Animals can attack</strong><span>As an animal, the attack button bites or mauls the person in front. A bear or alligator downs someone in two hits, a dog in four or five, a cat just nips</span></div>
+        <label class="switch"><input id="animals_attack" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
         <div class="toggle-copy"><strong>Show hair, body and unsorted pieces</strong><span>Pieces of a kind the mod doesn't know</span></div>
         <label class="switch"><input id="show_unsorted" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
       </div>
@@ -246,6 +250,7 @@
       <div class="grid-3">
         <div class="field"><label for="menu">Open Menu</label><input id="menu" type="text" class="mono" /></div>
         <div class="field"><label for="restore">Put My Clothes Back</label><input id="restore" type="text" class="mono" /></div>
+        <div class="field"><label for="animal_attack">Animal Attack (extra key)</label><input id="animal_attack" type="text" class="mono" /></div>
         <div class="field"><label for="rescan">Debug: Rescan</label><input id="rescan" type="text" class="mono" /></div>
         <div class="field"><label for="preset_1">Wear Preset 1</label><input id="preset_1" type="text" class="mono" /></div>
         <div class="field"><label for="preset_2">Wear Preset 2</label><input id="preset_2" type="text" class="mono" /></div>
@@ -264,8 +269,8 @@
     </div>
   </div>
 <script>
-  const KEYS = { menu: "F8", restore: "none", rescan: "none", preset_1: "none", preset_2: "none", preset_3: "none", preset_4: "none", preset_5: "none" };
-  const FLAGS = { preview: true, wardrobe_screen: true, menu_camera: true, only_my_character: true, replace_same_place: true, preset_clothing_only: false, leg_holster_first: true, show_unsorted: true, show_codes: true, notifications: false };
+  const KEYS = { menu: "F8", restore: "none", rescan: "none", animal_attack: "none", preset_1: "none", preset_2: "none", preset_3: "none", preset_4: "none", preset_5: "none" };
+  const FLAGS = { preview: true, wardrobe_screen: true, menu_camera: true, only_my_character: true, replace_same_place: true, preset_clothing_only: false, leg_holster_first: true, animals_attack: true, show_unsorted: true, show_codes: true, notifications: false };
   const SECONDS = 20, MAX_PRESETS = 20, MAX_BYTES = 3900, MAX_RESULTS = 60;
   const IDLE = "Changes apply the next time you start the game";
   const $ = (id) => document.getElementById(id);
