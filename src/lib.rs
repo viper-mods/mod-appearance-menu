@@ -1169,6 +1169,11 @@ struct Wardrobe {
     obody_pad_prev: u16,
     /// Timestamp (ms) of last periodic OBody NPC morph re-application.
     obody_reapply_ms: u64,
+    /// Recently observed live NPC bodies keyed by `model_hash`, used for Hot-CofVIe VIP booth
+    /// cloned double inheritance within 15 m (`hotcofvie_club.luau`).
+    obody_recent_models: BTreeMap<u64, Vec<obody::RecentModelBody<(bool, sliders::CharacterSliders)>>>,
+    /// Official Hot-CofVIe v1.3.0 scene + bed cuddle + 500 ms grace tracker.
+    hc_tracker: height::HotCofvieTracker,
     /// Active rows shown in Rockstar's native `generic_dynamic_list` (`0x2848_F83F`) OBody window.
     obody_gdl_rows: Vec<ObodyGdlRowKind>,
     /// Currently focused row index in `obody_gdl`.
@@ -6920,12 +6925,16 @@ impl Wardrobe {
 
     fn tick_obody_pad(&mut self, g: &Game<'_>) {
         let now = g.now_ms();
-        // Periodically keep live OBody per-instance AND saved `obody.json` per-model overrides applied!
+        // Periodically keep live OBody per-instance AND saved `obody.json` per-model overrides applied,
+        // and inherit VIP dancer bodies onto Hot-CofVIe cloned doubles (`hotcofvie_club.luau`)!
         if !sliders::external_body_mod_detected()
-            && (!self.obody_npc_sliders.is_empty() || !self.obody_cfg.npc_model_assignments.is_empty())
+            && (!self.obody_npc_sliders.is_empty()
+                || !self.obody_cfg.npc_model_assignments.is_empty()
+                || self.obody_cfg.auto_distribute)
             && now.saturating_sub(self.obody_reapply_ms) >= 500
         {
             self.obody_reapply_ms = now;
+            let hc_present = height::is_hotcofvie_present();
             let my_addr = g.player().ok().map(|p| p.entity().address()).unwrap_or(0);
             for ped in g.peds() {
                 if !ped.is_alive() {
@@ -6935,14 +6944,72 @@ impl Wardrobe {
                 if addr < 0x1_0000 || addr == my_addr {
                     continue;
                 }
-                if let Some((is_male, sl)) = self.obody_npc_sliders.get(&addr) {
-                    let _ = sliders::apply_to_ped(addr, *is_male, self.sliders.uncapped, sl);
-                } else if let Ok(model) = ped.model() {
-                    if let Some(slug) = self.obody_cfg.preset_for_model(model.hash()) {
-                        let is_female = catalog::is_female(sets::archetype_of(model)).unwrap_or(true);
+                let model = ped.model().ok();
+                let model_hash = model.map(|m| m.hash()).unwrap_or(0);
+                let ped_pos = ped.position().ok().map(|p| [p.x, p.y, p.z]);
+
+                if let Some((is_male, sl)) = self.obody_npc_sliders.get(&addr).cloned() {
+                    let _ = sliders::apply_to_ped(addr, is_male, self.sliders.uncapped, &sl);
+                    if model_hash != 0 {
+                        if let Some(pos) = ped_pos {
+                            let list = self.obody_recent_models.entry(model_hash).or_default();
+                            list.retain(|r| {
+                                r.addr != addr
+                                    && now.saturating_sub(r.seen_ms) <= obody::VIP_DOUBLE_TTL_MS
+                            });
+                            if list.len() >= 4 {
+                                list.remove(0);
+                            }
+                            list.push(obody::RecentModelBody {
+                                addr,
+                                pos,
+                                seen_ms: now,
+                                body: (is_male, sl),
+                            });
+                        }
+                    }
+                } else if let Some(m) = model {
+                    if let Some(slug) = self.obody_cfg.preset_for_model(model_hash) {
+                        let is_female = catalog::is_female(sets::archetype_of(m)).unwrap_or(true);
                         let is_male = !is_female;
                         if let Some((sl, uncapped)) = self.apply_slug_to_sliders(slug, is_male) {
                             let _ = sliders::apply_to_ped(addr, is_male, uncapped, &sl);
+                        }
+                    } else if hc_present && model_hash != 0 {
+                        // VIP booth cloned double inheritance: inherit from any live/recent ped
+                        // of the exact same `model_hash` within 15 m!
+                        let inherited = ped_pos.and_then(|pos| {
+                            self.obody_recent_models
+                                .get(&model_hash)
+                                .and_then(|list| obody::find_inherited_vip_double(list, addr, pos, now))
+                        });
+                        if let Some((is_male, sl)) = inherited {
+                            let _ = sliders::apply_to_ped(addr, is_male, self.sliders.uncapped, &sl);
+                            self.obody_npc_sliders.insert(addr, (is_male, sl));
+                        } else if self.obody_cfg.auto_distribute {
+                            let is_female = catalog::is_female(sets::archetype_of(m)).unwrap_or(false);
+                            if is_female {
+                                let fem_starters: Vec<&sliders::StarterPreset> = sliders::STARTER_PRESETS
+                                    .iter()
+                                    .filter(|p| !p.is_male)
+                                    .collect();
+                                if !fem_starters.is_empty() {
+                                    let idx = obody::deterministic_model_preset_idx(
+                                        model_hash,
+                                        fem_starters.len(),
+                                    );
+                                    let st = fem_starters[idx];
+                                    let mut sl = sliders::CharacterSliders::default();
+                                    sl.apply_starter(st);
+                                    let _ = sliders::apply_to_ped(
+                                        addr,
+                                        false,
+                                        self.sliders.uncapped || st.uncapped,
+                                        &sl,
+                                    );
+                                    self.obody_npc_sliders.insert(addr, (false, sl));
+                                }
+                            }
                         }
                     }
                 }
@@ -7754,21 +7821,21 @@ impl Wardrobe {
             return;
         }
         let now_ms = g.now_ms();
+        height::tick_deferred_pose_hook(now_ms);
         let allow_yield = self.sliders.yield_scale_in_intimacy;
         if self.sliders.auto_align_intimacy && !height::auto_align_enabled() {
             height::set_auto_align_config(true, self.sliders.align_contact_mode);
         }
-        if self.sliders.auto_align_intimacy
-            && now_ms.saturating_sub(self.bbc_log_poll_ms) >= 250
-        {
+        if now_ms.saturating_sub(self.bbc_log_poll_ms) >= 250 {
             self.bbc_log_poll_ms = now_ms;
             if let Some(tail) = height::poll_bbc_log_text(&mut self.bbc_log_stamp) {
                 self.bbc_anim_hints[0] = height::parse_bbc_log_tail(&tail, true);
                 self.bbc_anim_hints[1] = height::parse_bbc_log_tail(&tail, false);
             }
-            if let Some(tail) = height::poll_hotcofvie_log_text(&mut self.hotcofvie_log_stamp) {
-                self.bbc_anim_hints[0] = height::parse_hotcofvie_log_tail(&tail, true);
-                self.bbc_anim_hints[1] = height::parse_hotcofvie_log_tail(&tail, false);
+            if let Some(tail) = height::poll_hotcofvie_log_text(now_ms, &mut self.hotcofvie_log_stamp) {
+                self.hc_tracker.update_from_tail(&tail, now_ms);
+                self.bbc_anim_hints[0] = self.hc_tracker.hint(true).cloned();
+                self.bbc_anim_hints[1] = self.hc_tracker.hint(false).cloned();
             }
         }
         // Only treat the Safehouse Wardrobe as open when `SHOP_MENU` UIApp (`0x4CE0_2008`) is
@@ -7852,13 +7919,17 @@ impl Wardrobe {
             // GTA VI preloads the safehouse Wardrobe catalog in the background while standing in
             // the safehouse, and same-model Wardrobe clones are already filtered (`p_model == me_model`).
             if let Some((me_addr, me_model, cur, on_foot, my_speed)) = subject {
-                height::set_slot_ground_enabled(slot, on_foot);
+                // Disable ground/furniture height shift while in a vehicle OR during a Hot-CofVIe car scene!
+                let hc_car = self.hc_tracker.is_in_car_scene();
+                height::set_slot_ground_enabled(slot, on_foot && !hc_car);
 
                 // Auto-align whenever the user enabled it AND this slot is NOT actively yielding to
-                // 1.00x (even if `yield_scale_in_intimacy` is ON, e.g. when `bbc-mods` leaves custom
-                // scale active during intimacy instead of locking `+0x5C/+0x6C` to `0.0`).
+                // 1.00x (and skip while in a Hot-CofVIe car scene or bed cuddle!).
                 let slot_yielding = height::slot_yielding_active(slot);
-                let auto_align_on = self.sliders.auto_align_intimacy && !slot_yielding;
+                let auto_align_on = self.sliders.auto_align_intimacy
+                    && !slot_yielding
+                    && !hc_car
+                    && !self.hc_tracker.cuddle_active;
                 if auto_align_on && on_foot && !in_wardrobe_ui {
                     let mut best_partner: Option<(usize, Option<usize>, f32, f32, f32)> = None;
                     let mut check_candidate = |ped: &viper::Ped<'_>| {
@@ -7989,7 +8060,28 @@ impl Wardrobe {
                     self.height_lock_guards[slot].reset();
                 }
                 height::set_slot_yielding(slot, false);
+            } else if self.hc_tracker.is_active(now_ms) && !height::is_vanilla(desired) {
+                // Official Hot-CofVIe v1.3.0 sex scene, bed cuddle, or 500 ms post-scene grace:
+                // hold yield cleanly with zero 1-frame snap between `hotcoffee: ended` and `cuddle: after the scene`.
+                if !height::slot_yielding_active(slot) {
+                    height::set_slot_yielding(slot, true);
+                    let who = if slot == 0 { "Jason" } else { "Lucia" };
+                    viper::log!(
+                        "height: Hot-CofVIe scene/cuddle active on {who} (car={}, cuddle={}) — yielding cleanly to 1.00x",
+                        self.hc_tracker.is_in_car_scene(),
+                        self.hc_tracker.cuddle_active
+                    );
+                }
+                continue;
             } else if !height::is_vanilla(desired) {
+                if !self.height_lock_guards[slot].is_yielding() && height::slot_yielding_active(slot)
+                {
+                    height::set_slot_yielding(slot, false);
+                    let who = if slot == 0 { "Jason" } else { "Lucia" };
+                    viper::log!(
+                        "height: Hot-CofVIe scene/cuddle ended on {who} — restoring saved height {desired:.2}x"
+                    );
+                }
                 // Check player ped against `ExternalLockGuard` so we yield cleanly if VISF intimacy
                 // locks `CPed +0x5C/+0x6C` to exact `0.0` every frame (only when toggle is ON).
                 let lead_model = if slot == 0 { LEAD_MAN } else { LEAD_WOMAN };

@@ -18,7 +18,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Minimum user-selectable body height multiplier (`0.50x`).
 pub const MIN_SCALE: f32 = 0.50;
@@ -1057,31 +1058,198 @@ pub fn classify_anim_name(
     None
 }
 
-/// Scans `plugins/hotcofvie/hotcofvie.log` text backwards to find the most recent Hot CofVIe scene
-/// (`hotcoffee: <Scene> started`, `hotcoffee: swapped to <Scene>`, or `hotcoffee: ended`).
-pub fn parse_hotcofvie_log_tail(log_text: &str, is_male_slot: bool) -> Option<AnimSceneHint> {
-    for line in log_text.lines().rev() {
-        let Some(pos) = line.find("hotcoffee:") else { continue };
-        let msg = line[pos + 10..].trim();
-        if msg.starts_with("ended") {
-            return None;
+/// Full parsed state from `hotcofvie.log` (Official Hot-CofVIe v1.3.0): tracks active sex scenes,
+/// in-car scenes, and post-scene / standalone bed cuddle scenes independently.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HotCofvieLogState {
+    pub scene_active: bool,
+    pub in_car: bool,
+    pub cuddle_active: bool,
+    pub hint: Option<AnimSceneHint>,
+}
+
+/// Stateful Hot-CofVIe scene & cuddle tracker with a 500 ms post-scene grace window so a
+/// `hotcoffee: ended (...)` followed immediately by `cuddle: after the scene (...)` never
+/// produces a 1-frame height snap.
+#[derive(Clone, Debug, Default)]
+pub struct HotCofvieTracker {
+    pub scene_active: bool,
+    pub in_car: bool,
+    pub cuddle_active: bool,
+    pub grace_until_ms: u64,
+    pub hint_male: Option<AnimSceneHint>,
+    pub hint_female: Option<AnimSceneHint>,
+}
+
+impl HotCofvieTracker {
+    pub const GRACE_MS: u64 = 500;
+
+    /// Ingests a fresh `hotcofvie.log` tail at `now_ms` and updates scene/cuddle/grace state.
+    pub fn update_from_tail(&mut self, log_text: &str, now_ms: u64) {
+        let st_m = parse_hotcofvie_log_state(log_text, true);
+        let st_f = parse_hotcofvie_log_state(log_text, false);
+        let was_scene = self.scene_active;
+        self.scene_active = st_m.scene_active;
+        self.in_car = st_m.in_car;
+        self.cuddle_active = st_m.cuddle_active;
+        self.hint_male = st_m.hint;
+        self.hint_female = st_f.hint;
+        if self.scene_active || self.cuddle_active {
+            self.grace_until_ms = 0;
+        } else if was_scene {
+            self.grace_until_ms = now_ms.saturating_add(Self::GRACE_MS);
         }
-        if let Some(scene) = msg.strip_prefix("swapped to ") {
-            let scene_name = scene.split_whitespace().next().unwrap_or("").trim();
-            if !scene_name.is_empty() {
-                let lock = classify_anim_name(scene_name, None, is_male_slot);
-                return Some(AnimSceneHint { stage_name: String::from(scene_name), lock });
-            }
+    }
+
+    /// True whenever a Hot-CofVIe sex scene, bed cuddle, or 500 ms post-scene transition grace is active.
+    #[inline]
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        self.scene_active
+            || self.cuddle_active
+            || (self.grace_until_ms != 0 && now_ms < self.grace_until_ms)
+    }
+
+    /// True while an active Hot-CofVIe car scene is playing (skip ground/furniture height shift).
+    #[inline]
+    pub fn is_in_car_scene(&self) -> bool {
+        self.scene_active && self.in_car
+    }
+
+    /// Returns the active scene hint for `is_male_slot` if a Hot-CofVIe scene is currently active.
+    pub fn hint(&self, is_male_slot: bool) -> Option<&AnimSceneHint> {
+        if is_male_slot {
+            self.hint_male.as_ref()
+        } else {
+            self.hint_female.as_ref()
         }
-        if let Some(prefix) = msg.strip_suffix(" started") {
-            let scene_name = prefix.trim();
-            if !scene_name.is_empty() {
-                let lock = classify_anim_name(scene_name, None, is_male_slot);
-                return Some(AnimSceneHint { stage_name: String::from(scene_name), lock });
+    }
+}
+
+/// Strips a trailing `.vise-hot` folder segment (case-insensitive) from a UTF-16 directory path
+/// when VISE hot-reloaded `hotcofvie.asi` from `.vise-hot\hotcofvie.asi`.
+pub fn strip_vise_hot_dir(dir: &[u16]) -> Vec<u16> {
+    let mut end = dir.len();
+    while end > 0 && (dir[end - 1] == b'\\' as u16 || dir[end - 1] == b'/' as u16) {
+        end -= 1;
+    }
+    let trimmed = &dir[..end];
+    let last_sep = trimmed
+        .iter()
+        .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16);
+    let tail = match last_sep {
+        Some(idx) => &trimmed[idx + 1..],
+        None => trimmed,
+    };
+    const VISE_HOT: &[u8] = b".vise-hot";
+    let is_vise_hot = tail.len() == VISE_HOT.len()
+        && tail
+            .iter()
+            .zip(VISE_HOT.iter())
+            .all(|(&w, &b)| w <= 0x7F && (w as u8).to_ascii_lowercase() == b);
+    if is_vise_hot {
+        if let Some(idx) = last_sep {
+            return trimmed[..idx].to_vec();
+        }
+    }
+    trimmed.to_vec()
+}
+
+/// Extracts `plugins_dir = <path>` from `vise.ini` (ignoring `#` / `;` comments and quotes).
+pub fn parse_vise_ini_plugins_dir(ini_text: &str) -> Option<String> {
+    for raw in ini_text.lines() {
+        let line = raw.split(['#', ';']).next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case("plugins_dir") {
+            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(String::from(val));
             }
         }
     }
     None
+}
+
+/// Parses `plugins/hotcofvie/hotcofvie.log` forward through the tail to resolve active sex scene,
+/// in-car flag, and post-scene / standalone bed cuddle state cleanly.
+pub fn parse_hotcofvie_log_state(log_text: &str, is_male_slot: bool) -> HotCofvieLogState {
+    let mut st = HotCofvieLogState::default();
+    let mut pending_in_car = false;
+    for line in log_text.lines() {
+        if let Some(pos) = line.find("hotcoffee:") {
+            let msg = line[pos + 10..].trim();
+            if msg.starts_with("ended") {
+                st.scene_active = false;
+                st.in_car = false;
+                st.hint = None;
+                pending_in_car = false;
+                continue;
+            }
+            if msg.contains(" in the car") {
+                pending_in_car = true;
+                if st.scene_active {
+                    st.in_car = true;
+                }
+                continue;
+            }
+            if let Some(rest) = msg.strip_prefix("swapped to ") {
+                let scene_name = rest
+                    .split(|c: char| c == '(' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !scene_name.is_empty() {
+                    let lock = classify_anim_name(scene_name, None, is_male_slot);
+                    st.scene_active = true;
+                    st.cuddle_active = false;
+                    if scene_name.len() >= 3 && scene_name[..3].eq_ignore_ascii_case("car") {
+                        st.in_car = true;
+                    }
+                    st.hint = Some(AnimSceneHint {
+                        stage_name: String::from(scene_name),
+                        lock,
+                    });
+                }
+                continue;
+            }
+            let started_scene = if let Some(idx) = msg.find(" started (") {
+                Some(msg[..idx].trim())
+            } else {
+                msg.strip_suffix(" started").map(|s| s.trim())
+            };
+            if let Some(scene_name) = started_scene {
+                if !scene_name.is_empty() && !scene_name.contains("not started") {
+                    let lock = classify_anim_name(scene_name, None, is_male_slot);
+                    let is_car_name =
+                        scene_name.len() >= 3 && scene_name[..3].eq_ignore_ascii_case("car");
+                    st.scene_active = true;
+                    st.cuddle_active = false;
+                    st.in_car = pending_in_car || is_car_name;
+                    pending_in_car = false;
+                    st.hint = Some(AnimSceneHint {
+                        stage_name: String::from(scene_name),
+                        lock,
+                    });
+                }
+            }
+        } else if let Some(pos) = line.find("cuddle:") {
+            let msg = line[pos + 7..].trim();
+            if msg.starts_with("ended") {
+                st.cuddle_active = false;
+            } else if msg.starts_with("after the scene") || msg.starts_with("on ") {
+                st.cuddle_active = true;
+                st.scene_active = false;
+                st.in_car = false;
+                st.hint = None;
+            }
+        }
+    }
+    st
+}
+
+/// Scans `plugins/hotcofvie/hotcofvie.log` text to find the most recent active Hot CofVIe scene
+/// (`hotcoffee: <Scene> started (...)`, `hotcoffee: swapped to <Scene>`, or `hotcoffee: ended`).
+pub fn parse_hotcofvie_log_tail(log_text: &str, is_male_slot: bool) -> Option<AnimSceneHint> {
+    parse_hotcofvie_log_state(log_text, is_male_slot).hint
 }
 
 /// Scans `bbc-mods.log` text backwards to find the most recent intimacy scene state (`STARTED`,
@@ -3187,6 +3355,126 @@ mod runtime {
         }
     }
 
+    static POSE_HOOK_DEFERRED: AtomicBool = AtomicBool::new(false);
+    static POSE_DEFER_START_MS: AtomicU64 = AtomicU64::new(0);
+    static HC_LOG_PROBE_MS: AtomicU64 = AtomicU64::new(0);
+    static HC_LOG_PATH_CACHE: viper_rt::sys::Mutex<Option<viper_rt::sys::WidePath>> =
+        viper_rt::sys::Mutex::new(None);
+
+    /// Walks x64 `PEB.Ldr.InMemoryOrderModuleList` (zero Win32 imports) to find the parent
+    /// directory of a loaded module by `BaseDllName` (case-insensitive).
+    unsafe fn peb_module_dir(target_name: &str) -> Option<Vec<u16>> {
+        let peb: *const u8;
+        core::arch::asm!(
+            "mov {}, gs:[0x60]",
+            out(reg) peb,
+            options(nostack, pure, readonly)
+        );
+        if peb.is_null() {
+            return None;
+        }
+        let ldr = *(peb.add(0x18) as *const *const u8);
+        if ldr.is_null() {
+            return None;
+        }
+        let head = ldr.add(0x20);
+        let mut cur = *(head as *const *const u8);
+        let target_bytes = target_name.as_bytes();
+        for _ in 0..4096 {
+            if cur.is_null() || cur == head {
+                break;
+            }
+            let dll_base = *(cur.add(0x20) as *const *const u8);
+            let base_len = *(cur.add(0x48) as *const u16) as usize / 2;
+            let base_buf = *(cur.add(0x50) as *const *const u16);
+            if !dll_base.is_null() && !base_buf.is_null() && base_len == target_bytes.len() {
+                let wide = core::slice::from_raw_parts(base_buf, base_len);
+                let matched = wide.iter().zip(target_bytes.iter()).all(|(&w, &b)| {
+                    w <= 0x7F && (w as u8).to_ascii_lowercase() == b.to_ascii_lowercase()
+                });
+                if matched {
+                    let full_len = *(cur.add(0x38) as *const u16) as usize / 2;
+                    let full_buf = *(cur.add(0x40) as *const *const u16);
+                    if !full_buf.is_null() && full_len > 0 && full_len < 1024 {
+                        let full = core::slice::from_raw_parts(full_buf, full_len);
+                        if let Some(sep) =
+                            full.iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+                        {
+                            return Some(full[..sep].to_vec());
+                        }
+                    }
+                    return Some(Vec::new());
+                }
+            }
+            cur = *(cur as *const *const u8);
+        }
+        None
+    }
+
+    pub fn is_hotcofvie_present() -> bool {
+        unsafe {
+            if peb_module_dir("hotcofvie.asi").is_some() {
+                return true;
+            }
+            if let Some(vise_dir) = peb_module_dir("vise_core.dll") {
+                if !vise_dir.is_empty() {
+                    let p = viper_rt::sys::WidePath::join(&[&vise_dir], "plugins\\hotcofvie.asi");
+                    if viper_rt::sys::file_stamp(&p).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+        let exe = viper_rt::sys::exe_dir();
+        if !exe.is_empty() {
+            let p = viper_rt::sys::WidePath::join(&[&exe], "plugins\\hotcofvie.asi");
+            if viper_rt::sys::file_stamp(&p).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn tick_deferred_pose_hook(now_ms: u64) {
+        if !POSE_HOOK_DEFERRED.load(Ordering::Acquire) {
+            return;
+        }
+        let base = hooks::game_base();
+        let size = hooks::game_size();
+        if base == 0 || (RVA_CR_SKELETON_POSE_UPDATE as usize) >= size {
+            return;
+        }
+        let first_byte = unsafe { *((base + RVA_CR_SKELETON_POSE_UPDATE as usize) as *const u8) };
+        let start = POSE_DEFER_START_MS.load(Ordering::Acquire);
+        let timed_out = now_ms.saturating_sub(start) >= 6_000;
+        if first_byte == 0xE9 || timed_out {
+            if POSE_HOOK_DEFERRED
+                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let res = unsafe {
+                    crate::wardrobe_native::detour_or_chain_rva(
+                        RVA_CR_SKELETON_POSE_UPDATE,
+                        PROLOGUE_CR_SKELETON_POSE_UPDATE,
+                        hook_pose_update as *const () as usize,
+                        &ORIG_POSE_UPDATE,
+                    )
+                };
+                if first_byte == 0xE9 {
+                    viper::log!(
+                        "height: chained PoseAndUpdateFused cleanly after VISE/Hot-CofVIe ({:?})",
+                        res
+                    );
+                } else {
+                    viper::log!(
+                        "height: deferred PoseAndUpdateFused fallback installed after 6s timeout ({:?})",
+                        res
+                    );
+                }
+            }
+        }
+    }
+
     pub fn install() {
         HOOK_ENABLED.store(true, Ordering::Release);
         let m_apply = unsafe {
@@ -3205,13 +3493,30 @@ mod runtime {
                 &ORIG_PED_SET_MATRIX,
             )
         };
-        let m_pose = unsafe {
-            crate::wardrobe_native::detour_or_chain_rva(
-                RVA_CR_SKELETON_POSE_UPDATE,
-                PROLOGUE_CR_SKELETON_POSE_UPDATE,
-                hook_pose_update as *const () as usize,
-                &ORIG_POSE_UPDATE,
-            )
+        let defer_pose = {
+            let base = hooks::game_base();
+            let size = hooks::game_size();
+            let is_vanilla = base != 0
+                && (RVA_CR_SKELETON_POSE_UPDATE as usize) < size
+                && unsafe { *((base + RVA_CR_SKELETON_POSE_UPDATE as usize) as *const u8) } != 0xE9;
+            is_vanilla && is_hotcofvie_present()
+        };
+        let m_pose: Result<&'static str, String> = if defer_pose {
+            POSE_DEFER_START_MS.store(viper_rt::sys::now_ms(), Ordering::Release);
+            POSE_HOOK_DEFERRED.store(true, Ordering::Release);
+            viper::log!(
+                "height: deferring PoseAndUpdateFused (0x04DA5740) so VISE/Hot-CofVIe can register its strict 19-byte hook first"
+            );
+            Ok("deferred-for-vise")
+        } else {
+            unsafe {
+                crate::wardrobe_native::detour_or_chain_rva(
+                    RVA_CR_SKELETON_POSE_UPDATE,
+                    PROLOGUE_CR_SKELETON_POSE_UPDATE,
+                    hook_pose_update as *const () as usize,
+                    &ORIG_POSE_UPDATE,
+                )
+            }
         };
         let m_upd = unsafe {
             crate::wardrobe_native::detour_or_chain_rva(
@@ -3556,8 +3861,79 @@ mod runtime {
         poll_rel_log_tail("bbc-mods.log", last_stamp)
     }
 
-    pub fn poll_hotcofvie_log_text(last_stamp: &mut (u64, u64)) -> Option<String> {
-        poll_rel_log_tail("plugins\\hotcofvie\\hotcofvie.log", last_stamp)
+    fn resolve_hotcofvie_log_path(now_ms: u64) -> Option<viper_rt::sys::WidePath> {
+        {
+            let guard = HC_LOG_PATH_CACHE.lock();
+            if let Some(p) = guard.as_ref() {
+                return Some(p.clone());
+            }
+        }
+        let last_probe = HC_LOG_PROBE_MS.load(Ordering::Acquire);
+        if last_probe != 0 && now_ms.saturating_sub(last_probe) < 5_000 {
+            return None;
+        }
+        HC_LOG_PROBE_MS.store(now_ms.max(1), Ordering::Release);
+
+        let mut candidates: Vec<viper_rt::sys::WidePath> = Vec::new();
+        if let Some(dir) = unsafe { peb_module_dir("hotcofvie.asi") } {
+            if !dir.is_empty() {
+                let clean = strip_vise_hot_dir(&dir);
+                if !clean.is_empty() {
+                    candidates.push(viper_rt::sys::WidePath::join(&[&clean], "hotcofvie\\hotcofvie.log"));
+                }
+            }
+        }
+        if let Some(vdir) = unsafe { peb_module_dir("vise_core.dll") } {
+            if !vdir.is_empty() {
+                let ini_path = viper_rt::sys::WidePath::join(&[&vdir], "vise.ini");
+                if let Some(ini_bytes) = viper_rt::sys::read_file(&ini_path, 64 * 1024) {
+                    if let Ok(ini_txt) = core::str::from_utf8(&ini_bytes) {
+                        if let Some(pdir) = parse_vise_ini_plugins_dir(ini_txt) {
+                            let is_abs = pdir.len() >= 2 && pdir.as_bytes()[1] == b':';
+                            if is_abs {
+                                let w: Vec<u16> = pdir.encode_utf16().collect();
+                                candidates.push(viper_rt::sys::WidePath::join(&[&w], "hotcofvie\\hotcofvie.log"));
+                            } else {
+                                let rel = format!("{}\\hotcofvie\\hotcofvie.log", pdir.trim_end_matches(['\\', '/']));
+                                candidates.push(viper_rt::sys::WidePath::join(&[&vdir], &rel));
+                            }
+                        }
+                    }
+                }
+                candidates.push(viper_rt::sys::WidePath::join(&[&vdir], "plugins\\hotcofvie\\hotcofvie.log"));
+            }
+        }
+        let exe = viper_rt::sys::exe_dir();
+        if !exe.is_empty() {
+            candidates.push(viper_rt::sys::WidePath::join(&[&exe], "plugins\\hotcofvie\\hotcofvie.log"));
+            if let Some(parent) = crate::obody::parent_dir_u16(&exe) {
+                candidates.push(viper_rt::sys::WidePath::join(&[parent], "plugins\\hotcofvie\\hotcofvie.log"));
+            }
+        }
+
+        for cand in candidates {
+            if viper_rt::sys::file_stamp(&cand).is_some() {
+                *HC_LOG_PATH_CACHE.lock() = Some(cand.clone());
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    pub fn poll_hotcofvie_log_text(now_ms: u64, last_stamp: &mut (u64, u64)) -> Option<String> {
+        let path = resolve_hotcofvie_log_path(now_ms)?;
+        let stamp = viper_rt::sys::file_stamp(&path)?;
+        if stamp == *last_stamp {
+            return None;
+        }
+        *last_stamp = stamp;
+        let bytes = viper_rt::sys::read_file(&path, 2 * 1024 * 1024)?;
+        let tail = if bytes.len() > 16_384 {
+            &bytes[bytes.len() - 16_384..]
+        } else {
+            &bytes[..]
+        };
+        Some(String::from_utf8_lossy(tail).into_owned())
     }
 
     fn poll_rel_log_tail(rel_path: &str, last_stamp: &mut (u64, u64)) -> Option<String> {
@@ -3646,7 +4022,13 @@ mod runtime {
         None
     }
 
-    pub fn poll_hotcofvie_log_text(_last_stamp: &mut (u64, u64)) -> Option<String> {
+    pub fn is_hotcofvie_present() -> bool {
+        false
+    }
+
+    pub fn tick_deferred_pose_hook(_now_ms: u64) {}
+
+    pub fn poll_hotcofvie_log_text(_now_ms: u64, _last_stamp: &mut (u64, u64)) -> Option<String> {
         None
     }
 }
@@ -3726,10 +4108,21 @@ pub fn poll_bbc_log_text(last_stamp: &mut (u64, u64)) -> Option<String> {
     runtime::poll_bbc_log_text(last_stamp)
 }
 
-/// Checks `plugins/hotcofvie/hotcofvie.log` in the game root; returns `Some(text)` ONLY when
-/// `(mtime, size)` changed since `last_stamp` (O(1) zero-read no-op when absent or unchanged!).
-pub fn poll_hotcofvie_log_text(last_stamp: &mut (u64, u64)) -> Option<String> {
-    runtime::poll_hotcofvie_log_text(last_stamp)
+/// Returns `true` if `hotcofvie.asi` is loaded or installed under VISE / `<exe_dir>\plugins`.
+pub fn is_hotcofvie_present() -> bool {
+    runtime::is_hotcofvie_present()
+}
+
+/// Completes deferred `PoseAndUpdateFused` (`0x04DA_5740`) chaining once VISE/Hot-CofVIe installs
+/// its `E9` hook (or after the 6 s fallback timeout).
+pub fn tick_deferred_pose_hook(now_ms: u64) {
+    runtime::tick_deferred_pose_hook(now_ms);
+}
+
+/// Checks `hotcofvie.log` (resolved from `hotcofvie.asi` -> `vise_core.dll` -> `<exe_dir>\plugins`);
+/// returns `Some(text)` ONLY when `(mtime, size)` changed since `last_stamp`.
+pub fn poll_hotcofvie_log_text(now_ms: u64, last_stamp: &mut (u64, u64)) -> Option<String> {
+    runtime::poll_hotcofvie_log_text(now_ms, last_stamp)
 }
 
 #[allow(dead_code)]
@@ -4204,5 +4597,64 @@ mod tests {
 
         let hc_end = format!("{hc_log}[40.0] hotcoffee: ended\n");
         assert!(parse_hotcofvie_log_tail(&hc_end, false).is_none());
+    }
+
+    #[test]
+    fn hotcofvie_v130_state_machine_handles_car_grace_and_bed_cuddle() {
+        let mut tr = HotCofvieTracker::default();
+        // 1. Official v1.3.0 car scene log format (`started (N beats a loop, ...)`)
+        let car_log = "\
+[10.0] hotcoffee: CarOral in the car (vehicle 0x1234): each from their own seat, nobody moved\n\
+[10.1] hotcoffee: CarOral started (8 beats a loop, 3.20 s), stamina Jason 100.0 / 100.0\n";
+        tr.update_from_tail(car_log, 10_000);
+        assert!(tr.is_active(10_000));
+        assert!(tr.is_in_car_scene());
+        assert_eq!(tr.hint(false).unwrap().stage_name, "CarOral");
+        assert_eq!(tr.hint(false).unwrap().lock, Some(AnimTargetLock::OralAuto));
+
+        // 2. Scene ends -> 500 ms grace keeps `is_active` true so cuddle transition has zero snap!
+        let ended_log = format!("{car_log}[20.0] hotcoffee: ended (finished): pleasure 100, hits 8, misses 0, best combo 8\n");
+        tr.update_from_tail(&ended_log, 20_000);
+        assert!(!tr.scene_active);
+        assert!(!tr.is_in_car_scene());
+        assert!(tr.is_active(20_250), "within 500ms grace window");
+        assert!(!tr.is_active(20_600), "after 500ms grace window expires");
+
+        // 3. Immediate post-scene bed cuddle (`cuddle: after the scene (...)`)
+        let cuddle_log = format!("{ended_log}[20.0] cuddle: after the scene (amb@bed_cuddle)\n");
+        tr.update_from_tail(&cuddle_log, 20_050);
+        assert!(tr.cuddle_active);
+        assert!(tr.is_active(25_000));
+
+        // 4. Bed cuddle ends
+        let cuddle_end = format!("{cuddle_log}[40.0] cuddle: ended (player stood up)\n");
+        tr.update_from_tail(&cuddle_end, 40_000);
+        assert!(!tr.cuddle_active);
+        assert!(!tr.is_active(40_000));
+
+        // 5. Standalone bed cuddle (`cuddle: on bed (...)`)
+        tr.update_from_tail("[50.0] cuddle: on bed (amb@bed_cuddle)\n", 50_000);
+        assert!(tr.cuddle_active);
+        assert!(tr.is_active(50_000));
+    }
+
+    #[test]
+    fn vise_hot_strip_and_ini_plugins_dir_parsing() {
+        let hot: Vec<u16> = r"X:\gta6\plugins\.vise-hot".encode_utf16().collect();
+        let stripped = strip_vise_hot_dir(&hot);
+        assert_eq!(
+            crate::obody::u16_path_display(&stripped),
+            r"X:\gta6\plugins"
+        );
+        let normal: Vec<u16> = r"X:\gta6\plugins".encode_utf16().collect();
+        assert_eq!(
+            crate::obody::u16_path_display(&strip_vise_hot_dir(&normal)),
+            r"X:\gta6\plugins"
+        );
+        let ini = "# VISE config\nplugins_dir = \"custom_plugins\" ; comment\n";
+        assert_eq!(
+            parse_vise_ini_plugins_dir(ini).as_deref(),
+            Some("custom_plugins")
+        );
     }
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.22-beta.38
+
+- **Official `Hot-CofVIe v1.3.0` Full Compatibility (`height.rs`, `obody.rs`, `lib.rs`)**:
+  - **Deterministic `PoseAndUpdateFused` (`0x04DA_5740`) Hook Ordering**: Detects `vise_core.dll` + `hotcofvie.asi` via zero-import PEB walk; if `0x04DA_5740` still has vanilla prologue bytes at init, defers ONLY `PoseAndUpdateFused` until VISE writes its strict 19-byte `E9` hook (or 6 s fallback timeout), then chains cleanly on top so Hot-CofVIe Aim-by-posing never degrades to spring physics.
+  - **Bulletproof `hotcofvie.log` Resolution + Full Scene & Bed Cuddle State Machine**: Resolves `hotcofvie.log` in priority order (`hotcofvie.asi` module dir with `.vise-hot\` stripping -> `vise_core.dll` + `vise.ini` `plugins_dir` -> `<exe_dir>\plugins\hotcofvie\hotcofvie.log`), parses Official v1.3.0 `started (N beats a loop, ...)`, `in the car`, `swapped to`, `ended (`, `cuddle: after the scene (`, `cuddle: on `, and `cuddle: ended (`, and adds a 500 ms post-scene grace timer so scene->cuddle transitions have zero 1-frame height snap.
+  - **VIP Dancer Cloned Double OBody Inheritance**: Tracks live/recently-seen NPC bodies by `model_hash` (60 s TTL) so Hot-CofVIe VIP booth cloned doubles (`hotcofvie_club.luau`) automatically inherit the exact body preset of the same-model dancer within 15 m, and uses deterministic model-hash presets for OBody World Auto-Distribution when Hot-CofVIe is loaded.
+
 ## v0.1.22-beta.37
 
 - **1:1 GPL-3.0 Port of `fxceless/VICBBE` Safehouse Wardrobe `Body Studio` (`wardrobe_native.rs`, `lib.rs`)**:

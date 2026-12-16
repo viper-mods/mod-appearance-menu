@@ -389,6 +389,59 @@ pub fn u16_path_display(units: &[u16]) -> String {
     out
 }
 
+/// Max distance (15 m) to inherit an active/recent OBody preset onto a Hot-CofVIe VIP dancer double.
+pub const VIP_DOUBLE_MAX_DIST_M: f32 = 15.0;
+/// Retention window (60 s) for recently seen NPC bodies so a hidden dancer's body transfers cleanly.
+pub const VIP_DOUBLE_TTL_MS: u64 = 60_000;
+
+/// Recently observed live NPC body shape keyed by `model_hash`, used for Hot-CofVIe VIP booth
+/// cloned double inheritance (`hotcofvie_club.luau`).
+#[derive(Clone, Debug)]
+pub struct RecentModelBody<T> {
+    pub addr: usize,
+    pub pos: [f32; 3],
+    pub seen_ms: u64,
+    pub body: T,
+}
+
+/// Searches `recent` for the closest live/recently-tracked ped of the same `model_key` (different
+/// `new_addr`) within `VIP_DOUBLE_MAX_DIST_M` (15 m) and `VIP_DOUBLE_TTL_MS` (60 s).
+pub fn find_inherited_vip_double<T: Clone>(
+    recent: &[RecentModelBody<T>],
+    new_addr: usize,
+    new_pos: [f32; 3],
+    now_ms: u64,
+) -> Option<T> {
+    let max_d2 = VIP_DOUBLE_MAX_DIST_M * VIP_DOUBLE_MAX_DIST_M;
+    let mut best: Option<(f32, &T)> = None;
+    for r in recent {
+        if r.addr == new_addr || now_ms.saturating_sub(r.seen_ms) > VIP_DOUBLE_TTL_MS {
+            continue;
+        }
+        let dx = r.pos[0] - new_pos[0];
+        let dy = r.pos[1] - new_pos[1];
+        let dz = r.pos[2] - new_pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 <= max_d2 && best.is_none_or(|(bd2, _)| d2 < bd2) {
+            best = Some((d2, &r.body));
+        }
+    }
+    best.map(|(_, b)| b.clone())
+}
+
+/// Deterministic preset index from `model_key` (SplitMix64 mix), ensuring OBody World
+/// Auto-Distribution gives a cloned Hot-CofVIe VIP double the exact same body as the real dancer.
+pub fn deterministic_model_preset_idx(model_key: u64, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let mut z = model_key.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z as usize) % count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +515,41 @@ mod tests {
             u16_path_display(&containers[1]),
             r"X:\gta 6 runtimes"
         );
+    }
+
+    #[test]
+    fn vip_double_inherits_closest_same_model_body_within_15m() {
+        let recent = vec![
+            RecentModelBody {
+                addr: 0x1000,
+                pos: [100.0, 200.0, 10.0],
+                seen_ms: 50_000,
+                body: "cbbe_curvy",
+            },
+            RecentModelBody {
+                addr: 0x2000,
+                pos: [130.0, 200.0, 10.0], // 30m away -> out of range
+                seen_ms: 50_000,
+                body: "cbbe_slim",
+            },
+            RecentModelBody {
+                addr: 0x3000,
+                pos: [101.0, 200.0, 10.0],
+                seen_ms: 1_000, // expired (>60s old at t=70_000)
+                body: "cbbe_expired",
+            },
+        ];
+        // Cloned VIP double spawned 3 m from the real dancer at t=70_000
+        let inherited = find_inherited_vip_double(&recent, 0x9999, [103.0, 200.0, 10.0], 70_000);
+        assert_eq!(inherited, Some("cbbe_curvy"));
+        // Out of range (>15 m) returns None
+        assert_eq!(
+            find_inherited_vip_double(&recent, 0x9999, [100.0, 250.0, 10.0], 70_000),
+            None
+        );
+        // Deterministic model-hash index is stable across different ped pointers
+        let a = deterministic_model_preset_idx(0x60C2_ED33_168C_A0AB, 7);
+        let b = deterministic_model_preset_idx(0x60C2_ED33_168C_A0AB, 7);
+        assert_eq!(a, b);
     }
 }
