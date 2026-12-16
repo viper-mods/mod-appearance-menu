@@ -15,7 +15,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_char;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use viper_rt::sys::Mutex;
+use crate::upstream_rva::SyncMutex as Mutex;
 
 // =================================================================================================
 // Verified GTA VI 1.0.2.1 RVAs & Constants
@@ -538,6 +538,8 @@ static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 static REGISTERING: AtomicBool = AtomicBool::new(false);
 static OPEN: AtomicBool = AtomicBool::new(false);
+static OPEN_PENDING: AtomicBool = AtomicBool::new(false);
+static EXTERNAL_CLOSED: AtomicBool = AtomicBool::new(false);
 static PING_PONG: AtomicBool = AtomicBool::new(false);
 static HELD_NPC_PED: AtomicUsize = AtomicUsize::new(0);
 static ORIG_AI_TASK_UPDATE: AtomicUsize = AtomicUsize::new(0);
@@ -545,6 +547,23 @@ static ACTIVE_ROW_COUNT: AtomicU32 = AtomicU32::new(0);
 static OPENED_MS: AtomicU64 = AtomicU64::new(0);
 static PENDING_CLOSE_CHECK_MS: AtomicU64 = AtomicU64::new(0);
 
+enum ScriptCmd {
+    Open {
+        rows: Vec<GdlRow>,
+        held_ped_ptr: usize,
+        now_ms: u64,
+    },
+    SyncRows {
+        rows: Vec<GdlRow>,
+        notify_existing: bool,
+    },
+    Close {
+        close_native_app: bool,
+        now_ms: u64,
+    },
+}
+
+static PENDING_SCRIPT_CMDS: Mutex<VecDeque<ScriptCmd>> = Mutex::new(VecDeque::new());
 static PENDING_EVENTS: Mutex<VecDeque<GdlAction>> = Mutex::new(VecDeque::new());
 
 #[inline]
@@ -600,12 +619,18 @@ pub fn install(base: usize) {
 }
 
 pub fn set_held_ped(ped_ptr: usize) {
-    HELD_NPC_PED.store(ped_ptr, Ordering::Release);
+    // Safety guard: NEVER freeze the local player ped!
+    let safe_ptr = if ped_ptr != 0 && crate::upstream_rva::local_player_ped() == Some(ped_ptr) {
+        0
+    } else {
+        ped_ptr
+    };
+    HELD_NPC_PED.store(safe_ptr, Ordering::Release);
 }
 
 #[inline]
 pub fn is_open() -> bool {
-    OPEN.load(Ordering::Acquire)
+    OPEN.load(Ordering::Acquire) || OPEN_PENDING.load(Ordering::Acquire)
 }
 
 // =================================================================================================
@@ -1049,12 +1074,11 @@ fn ensure_datamodel_registered() -> bool {
 }
 
 // =================================================================================================
-// Public Open / Refresh / Close / Watchdog API
+// Public Open / Refresh / Close / Watchdog API (Executed Strictly on `rage::scrThread::UpdateAll`!)
 // =================================================================================================
 
-/// Updates the visible labels/values in `ROOT_DATA` (with ping-pong hash alternation) and notifies
-/// GTA VI's `UIDataModel` when `notify_existing == true`.
-pub fn sync_rows(rows: &[GdlRow], notify_existing: bool) {
+/// Internal sync running strictly on `rage::scrThread::UpdateAll` (`0x03DE_C110`).
+fn sync_rows_inner(rows: &[GdlRow], notify_existing: bool) {
     let pp = !PING_PONG.load(Ordering::Acquire);
     PING_PONG.store(pp, Ordering::Release);
     let lbl_base = if pp { TXT_LBL_B } else { TXT_LBL_A };
@@ -1084,47 +1108,58 @@ pub fn sync_rows(rows: &[GdlRow], notify_existing: bool) {
     }
 }
 
-/// Launches GTA VI's native `generic_dynamic_list` (`0x2848_F83F`) floating side blade with `rows`.
-pub fn open_window(rows: &[GdlRow], held_ped_ptr: usize, now_ms: u64) -> bool {
+/// Internal open running strictly on `rage::scrThread::UpdateAll` (`0x03DE_C110`, matching
+/// `VICBBE/lib.rs:84` verbatim so RAGE's script-thread TLS allocator & `UIDataModel` bind cleanly!).
+fn open_window_on_script_thread(rows: &[GdlRow], held_ped_ptr: usize, now_ms: u64) -> bool {
     let b = GAME_BASE.load(Ordering::Acquire);
     if b == 0 || !is_gameplay_input_safe() {
+        OPEN_PENDING.store(false, Ordering::Release);
+        EXTERNAL_CLOSED.store(true, Ordering::Release);
         return false;
     }
     if uiapp_state(b, GENERIC_DYNAMIC_LIST_APP_HASH) == Some(2) {
-        let _ = request_uiapp_transition(b, GENERIC_DYNAMIC_LIST_APP_HASH, TRANS_BACK);
+        let _ = close_all_uiapps_except(b, 0, true, true);
     }
     if !ensure_datamodel_registered() {
+        viper::log!("obody_gdl: DataModel not ready yet on script thread");
+        OPEN_PENDING.store(false, Ordering::Release);
+        EXTERNAL_CLOSED.store(true, Ordering::Release);
         return false;
     }
-    sync_rows(rows, false);
+    sync_rows_inner(rows, false);
     let count = rows.len().min(MAX_OBODY_ROWS);
     if !unsafe { resize_and_populate_list(b, count) } {
+        viper::log!("obody_gdl: fwuiDynamicList resize_and_populate_list failed (rows={count})");
+        OPEN_PENDING.store(false, Ordering::Release);
+        EXTERNAL_CLOSED.store(true, Ordering::Release);
         return false;
     }
     notify_datamodel_property(&[HASH_ROOT_GDL, HASH_DYNAMIC_LIST]);
 
     PENDING_CLOSE_CHECK_MS.store(0, Ordering::Release);
     PENDING_EVENTS.lock().clear();
-    HELD_NPC_PED.store(held_ped_ptr, Ordering::Release);
+    set_held_ped(held_ped_ptr);
     OPENED_MS.store(now_ms, Ordering::Release);
     OPEN.store(true, Ordering::Release);
+    OPEN_PENDING.store(false, Ordering::Release);
 
     let rc = launch_uiapp(b, GENERIC_DYNAMIC_LIST_APP_HASH, 0);
     viper::log!(
-        "obody_gdl: launched native generic_dynamic_list (rc={}, rows={})",
+        "obody_gdl: launched native generic_dynamic_list on scrThread (rc={}, rows={})",
         rc,
         count
     );
     if rc > 1 {
-        close_window(false, now_ms);
+        close_window_on_script_thread(false, now_ms);
+        EXTERNAL_CLOSED.store(true, Ordering::Release);
         return false;
     }
     true
 }
 
-/// Closes the native `generic_dynamic_list` floating side blade cleanly and releases any held NPC.
-pub fn close_window(close_native_app: bool, now_ms: u64) {
+fn close_window_on_script_thread(close_native_app: bool, now_ms: u64) {
     OPEN.store(false, Ordering::Release);
+    OPEN_PENDING.store(false, Ordering::Release);
     HELD_NPC_PED.store(0, Ordering::Release);
     if close_native_app {
         let b = GAME_BASE.load(Ordering::Acquire);
@@ -1139,17 +1174,54 @@ pub fn close_window(close_native_app: bool, now_ms: u64) {
     }
 }
 
-/// Returns `true` if `generic_dynamic_list` was closed externally by GTA VI while we thought it was open.
-pub fn poll_watchdog(now_ms: u64) -> bool {
+/// 60 Hz script-thread tick invoked directly from `rage::scrThread::UpdateAll` (`0x03DE_C110`).
+/// Executes all queued `generic_dynamic_list` DataModel registration, list population, `launch_uiapp`,
+/// `sync_rows`, `close_uiapp`, and watchdog checks strictly on GTA VI's real script thread!
+pub fn on_script_tick(now_ms: u64) {
+    // 1. Drain any queued open/sync/close commands from VIper's tick thread.
+    loop {
+        let cmd = {
+            let mut q = PENDING_SCRIPT_CMDS.lock();
+            q.pop_front()
+        };
+        let Some(cmd) = cmd else { break };
+        match cmd {
+            ScriptCmd::Open {
+                rows,
+                held_ped_ptr,
+                now_ms: req_ms,
+            } => {
+                let _ = open_window_on_script_thread(&rows, held_ped_ptr, now_ms.max(req_ms));
+            }
+            ScriptCmd::SyncRows {
+                rows,
+                notify_existing,
+            } => {
+                if REGISTERED.load(Ordering::Acquire) {
+                    sync_rows_inner(&rows, notify_existing);
+                }
+            }
+            ScriptCmd::Close {
+                close_native_app,
+                now_ms: req_ms,
+            } => {
+                close_window_on_script_thread(close_native_app, now_ms.max(req_ms));
+            }
+        }
+    }
+
+    // 2. Watchdog & deferred close cleanup strictly on script thread.
     let b = GAME_BASE.load(Ordering::Acquire);
     if b == 0 {
-        return false;
+        return;
     }
     if OPEN.load(Ordering::Acquire) {
         let opened = OPENED_MS.load(Ordering::Acquire);
         if now_ms.saturating_sub(opened) >= 650 && !is_uiapp_active(b, GENERIC_DYNAMIC_LIST_APP_HASH)
         {
-            return true;
+            OPEN.store(false, Ordering::Release);
+            HELD_NPC_PED.store(0, Ordering::Release);
+            EXTERNAL_CLOSED.store(true, Ordering::Release);
         }
     } else {
         let due = PENDING_CLOSE_CHECK_MS.load(Ordering::Acquire);
@@ -1160,7 +1232,56 @@ pub fn poll_watchdog(now_ms: u64) -> bool {
             }
         }
     }
-    false
+}
+
+/// Queues a live row label/value update to run on `rage::scrThread::UpdateAll`.
+pub fn sync_rows(rows: &[GdlRow], notify_existing: bool) {
+    let mut q = PENDING_SCRIPT_CMDS.lock();
+    if q.len() < 32 {
+        q.push_back(ScriptCmd::SyncRows {
+            rows: rows.to_vec(),
+            notify_existing,
+        });
+    }
+}
+
+/// Queues launching GTA VI's native `generic_dynamic_list` (`0x2848_F83F`) floating side blade on
+/// `rage::scrThread::UpdateAll` (`0x03DE_C110`).
+pub fn open_window(rows: &[GdlRow], held_ped_ptr: usize, now_ms: u64) -> bool {
+    let b = GAME_BASE.load(Ordering::Acquire);
+    if b == 0 || !is_gameplay_input_safe() {
+        return false;
+    }
+    EXTERNAL_CLOSED.store(false, Ordering::Release);
+    OPEN_PENDING.store(true, Ordering::Release);
+    let mut q = PENDING_SCRIPT_CMDS.lock();
+    q.clear();
+    q.push_back(ScriptCmd::Open {
+        rows: rows.to_vec(),
+        held_ped_ptr,
+        now_ms,
+    });
+    true
+}
+
+/// Queues closing the native `generic_dynamic_list` floating side blade cleanly on `scrThread::UpdateAll`
+/// and immediately releases any held NPC.
+pub fn close_window(close_native_app: bool, now_ms: u64) {
+    OPEN.store(false, Ordering::Release);
+    OPEN_PENDING.store(false, Ordering::Release);
+    EXTERNAL_CLOSED.store(false, Ordering::Release);
+    HELD_NPC_PED.store(0, Ordering::Release);
+    let mut q = PENDING_SCRIPT_CMDS.lock();
+    q.clear();
+    q.push_back(ScriptCmd::Close {
+        close_native_app,
+        now_ms,
+    });
+}
+
+/// Returns `true` once if `generic_dynamic_list` closed externally or failed to open on `scrThread`.
+pub fn poll_watchdog(_now_ms: u64) -> bool {
+    EXTERNAL_CLOSED.swap(false, Ordering::AcqRel)
 }
 
 #[cfg(test)]

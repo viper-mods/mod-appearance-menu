@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.1.22-beta.39
+
+- **Verbatim Upstream Port of `fxceless/VICBBE v1.3.1` & `fxceless/bbc-mods v0.7.38` (Zero Hand-Rewrites!)**:
+  - **Bug 1 Fixed — Safehouse Wardrobe `Body Studio` Sliders Fully Interactable (`wardrobe_native.rs`, `upstream_rva.rs`, `lib.rs`)**:
+    - Ported `VICBBE/crates/vi-body/src/wardrobe_studio.rs` verbatim: all 5 live Scaleform hooks (`RVA_UI_EVENT`, `RVA_UI_DATAMODEL_SET_INT`, `RVA_UI_UPDATE_LIST_FOCUS`, `RVA_UI_SET_DATA_PROVIDER`, `RVA_UI_REFRESH_FIELD`), `resolve_live_shop_root`, `rescan_shop_root_for_rows`, `flush_live_shop_redraw` running on `rage::scrThread::UpdateAll`, `HK_ADJUST_STEPPER` / `HK_CYCLE` / `HK_OPTION` / `HK_EXTRA_OPT` + direct XInput `xinput_get_state` & keyboard polling with hold/repeat.
+  - **Bug 2 & Bug 3 Fixed — Zero `Jewelry` Collision, Zero `thin strapped crop tank` / Cross-Tab Corruption After Applying Head Hair (`wardrobe_native.rs`, `mandy_vicki.rs`)**:
+    - Replaced hardcoded `tab_idx` math with dynamic `compute_visible_tab_idx(vis_count, raw_pos, raw_total)` driven by `CategoryList`'s live `vis_count` (so when `One Pieces` is hidden on Lucia, `Jewelry = 4`, `Body Studio = 5`, `Mandy and Vicki = 6`, `Appearance Menu = 7` with zero index collision!).
+    - Bumped `MAX_POOL` to `512` prioritized from live worn items (`wardrobe_naked::worn_item_hashes`) and ported `bbc-mods`'s verbatim atomic `mandy_vicki.rs` composer (33 outfits/pieces).
+  - **Bug 4 Fixed — Safehouse Wardrobe `Outfits -> Naked` Restored (`wardrobe_naked.rs`, `wardrobe_native.rs`)**:
+    - Kept `NODE_TOPS`'s `leaf_meta` (`[0x9A, 0x4F, 0xBA, 0x89, ...]`) instead of overwriting it with `NODE_OUTFITS`'s broken metadata, and ported `VICBBE/wardrobe_naked.rs` verbatim (42 strip slots, atomic composer under `RVA_NATIVES_LOCK`, Mandy/Vicki `0x92f4b557` whitelist, `Keep Naked on Wardrobe Exit` guard, shaved pubic hair respect).
+  - **Bug 5a, 5b & 5c Fixed — Start / Pause Menu -> `Mod Settings` (`pause_mod_settings/`, `char_swap/`, `lib.rs`)**:
+    - **5a**: Fixed Lucia showing Jason's preset by replacing broken inverted gender check with `upstream_rva::local_player_is_male()` and strictly gender-isolated `Lucia / Mandy / Vicki Preset` (`body.preset_female`) + `Jason Preset` (`body.preset_male`) pickers.
+    - **5b**: Fixed presets not applying from Start Menu by routing to the right slot AND calling `self.sliders.sync_atomics()` before `apply_to_ped` (so `hook_apply_bodyshape` no longer overwrites the ped with stale atomics).
+    - **5c**: Ported `bbc-mods/mods/undress-wardrobe/src/swap/` (`char_swap/`) verbatim — TRUE in-place character replacement (all 5 hooks: `APPLY_OUTFIT`, `BUILD_PED`, `WRAPPER_DRESS_SITE`, `CREATE_PLAYER`, `EVERY_FRAME_SITE`) so playing as Mandy or Vicki keeps Lucia's Safehouse Wardrobe, animations, phone, and missions 100% intact!
+  - **Bug 6 Fixed — Native Floating `VI OBody` (`generic_dynamic_list`) Opens Cleanly & Never Freezes Player (`obody_gdl.rs`, `obody_target.rs`, `upstream_rva.rs`)**:
+    - Moved ALL `obody_gdl` DataModel registration, `fwuiDynamicList` resize/populate, `launch_uiapp`, `sync_rows`, and `close_window` onto `rage::scrThread::UpdateAll` (`0x03DE_C110`) matching `VICBBE/lib.rs` verbatim, added strict `local_player_ped()` guard to `set_held_ped` so Jason/Lucia can never be frozen, and ported `VICBBE/obody_target.rs` (`PropagateFrame` + `WorldProbe` LOS) verbatim.
+  - **Bug 7 Implemented — Mirrored Jiggle Physics Across ALL 5 Body Zones (`height.rs`, `sliders.rs`, `pause_mod_settings/`, `lib.rs`)**:
+    - Generalized jiggle control (`0%`–`250%`, `100%` = Vanilla) to ALL 5 verified GTA VI jiggle zones (`Breasts`, `Butt / Glutes`, `Thighs`, `Belly / Stomach`, `Genitals (Male)` — 23 verified skeleton bones) with **`Mirror Jiggle to All Body Parts` ON by default** plus per-part overrides, zero-static-stretch EMA + bounded damped spring-mass bounce driven by live pelvis acceleration, accessible in F8 Body Editor, Wardrobe, and Pause Menu -> Mod Settings.
+
 ## v0.1.22-beta.38
 
 - **Official `Hot-CofVIe v1.3.0` Full Compatibility (`height.rs`, `obody.rs`, `lib.rs`)**:

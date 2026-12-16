@@ -3,7 +3,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use viper_rt::sys::Mutex;
+use crate::upstream_rva::SyncMutex as Mutex;
 
 #[derive(Clone, Copy)]
 pub struct SwitchEntry {

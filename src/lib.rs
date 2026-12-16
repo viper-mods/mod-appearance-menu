@@ -12,6 +12,7 @@ mod animal;
 mod body_hair;
 mod camera;
 mod catalog;
+mod char_swap;
 mod copy;
 mod current;
 mod details;
@@ -29,6 +30,7 @@ mod mandy_vicki;
 mod npcs;
 mod obody;
 mod obody_gdl;
+mod obody_target;
 mod pause_mod_settings;
 mod mesh;
 mod other;
@@ -37,6 +39,8 @@ mod profile;
 mod screen;
 mod sets;
 mod sliders;
+mod upstream_rva;
+mod wardrobe_naked;
 mod wardrobe_native;
 mod window;
 mod words;
@@ -57,6 +61,16 @@ use profile::{PresetMode, ProfileStore, TargetCharacter};
 
 #[cfg(not(test))]
 viper::register!(register);
+
+/// 60 Hz script-thread callback invoked directly inside `rage::scrThread::UpdateAll` (`0x03DE_C110`).
+/// Drives ALL native `SHOP_MENU` / `UIDataModel` / `generic_dynamic_list` / atomic clothing
+/// composer work (`wardrobe_native`, `wardrobe_naked`, `mandy_vicki`, `obody_gdl`) strictly on
+/// GTA VI's real script thread with RAGE's script TLS allocator active (verbatim `VICBBE` architecture!).
+#[cfg(all(not(test), target_os = "windows", target_arch = "x86_64"))]
+fn on_scr_update_all_tick(now_ms: u64) {
+    wardrobe_native::on_script_tick(now_ms);
+    obody_gdl::on_script_tick(now_ms);
+}
 
 fn register(m: &mut Mod) {
     // Before any save is loaded: saves may name custom pieces.
@@ -108,11 +122,16 @@ fn register(m: &mut Mod) {
     );
     sliders::install(sliders_store.cbbe_compat);
     wardrobe_native::install(sliders_store.native_wardrobe);
-    #[cfg(target_os = "windows")]
+    #[cfg(all(not(test), target_os = "windows", target_arch = "x86_64"))]
     {
         let base = viper::hooks::game_base();
         if base != 0 {
+            upstream_rva::resolve_title_tls_index(base);
+            upstream_rva::set_script_tick_callback(on_scr_update_all_tick);
+            upstream_rva::install_scr_update_hook(base);
+            char_swap::install(base);
             if !sliders::external_body_mod_detected() {
+                obody_target::install(base);
                 obody_gdl::install(base);
             }
             pause_mod_settings::install(base);
@@ -6252,13 +6271,38 @@ impl Wardrobe {
 
         let mut stared: Vec<(f32, ObodyNpcTarget)> = Vec::new();
         let mut nearby_fallback: Vec<(f32, ObodyNpcTarget)> = Vec::new();
+        let mut seen_addrs: Vec<usize> = Vec::new();
+
+        // 1. Verbatim `VICBBE` `camManager::PropagateFrame` + `WorldProbe` LOS stared-NPC lock!
+        if let Some(t) = obody_target::find_stared_npc(max_d, true) {
+            if let Some(h) = g
+                .peds()
+                .into_iter()
+                .find(|p| p.entity().address() == t.ped)
+                .and_then(|p| p.entity().handle().ok())
+            {
+                seen_addrs.push(t.ped);
+                stared.push((
+                    -1.0,
+                    ObodyNpcTarget {
+                        handle: h,
+                        addr: t.ped,
+                        dist_m: 1.0,
+                        is_male: t.is_male,
+                        is_player: false,
+                        model_hash: t.model_key,
+                        display_name: t.display_name,
+                    },
+                ));
+            }
+        }
 
         for ped in g.peds() {
             if !ped.is_alive() {
                 continue;
             }
             let addr = ped.entity().address();
-            if addr < 0x1_0000 || addr == my_addr {
+            if addr < 0x1_0000 || addr == my_addr || seen_addrs.contains(&addr) {
                 continue;
             }
             let Ok(pp) = ped.position() else { continue };
@@ -6751,33 +6795,57 @@ impl Wardrobe {
     }
 
     fn sync_pause_mod_settings_state(&self, g: &Game<'_>) {
-        let is_male = g
-            .player()
-            .ok()
-            .and_then(|p| p.model().ok())
-            .is_some_and(|m| !catalog::is_female(sets::archetype_of(m)).unwrap_or(false));
-        let slot = if is_male { 0 } else { 1 };
+        // Use exact native gender detection (`upstream_rva::local_player_is_male()`, falling back
+        // strictly to `model == LEAD_MAN` so Lucia is NEVER misclassified as Jason when archetype
+        // lookup hasn't finished yet!).
+        let is_male = upstream_rva::local_player_is_male().unwrap_or_else(|| {
+            g.player()
+                .ok()
+                .and_then(|p| p.model().ok())
+                .is_some_and(|m| m.hash() == LEAD_MAN.hash())
+        });
+        let active_slot = if is_male { 0 } else { 1 };
 
-        let mut names = alloc::vec![String::from("Vanilla Stock")];
-        for p in sliders::STARTER_PRESETS.iter().filter(|p| p.is_male == is_male) {
-            names.push(String::from(p.name));
-        }
-        for vp in self.vicbbe_presets.iter().filter(|p| p.is_male == is_male) {
-            names.push(vp.name.clone());
-        }
-        let tier_idx = match self.sliders.leads[slot].normal_tier {
+        // Strictly gender-isolated preset lists for BOTH Female (Lucia/Mandy/Vicki) and Male (Jason)!
+        let build_list = |male: bool, active_name: &str| -> (Vec<String>, usize) {
+            let mut names = alloc::vec![String::from("Vanilla Stock")];
+            for p in sliders::STARTER_PRESETS.iter().filter(|p| p.is_male == male) {
+                names.push(String::from(p.name));
+            }
+            for vp in self.vicbbe_presets.iter().filter(|p| p.is_male == male) {
+                names.push(vp.name.clone());
+            }
+            let idx = if active_name.is_empty() {
+                0
+            } else {
+                names
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(active_name))
+                    .unwrap_or(0)
+            };
+            (names, idx)
+        };
+        let (fem_names, fem_idx) = build_list(false, &self.sliders.leads[1].active_preset);
+        let (male_names, male_idx) = build_list(true, &self.sliders.leads[0].active_preset);
+
+        let tier_idx = match self.sliders.leads[active_slot].normal_tier {
             sliders::NormalTier::Auto => 0,
             sliders::NormalTier::Smooth => 1,
             sliders::NormalTier::Athletic => 2,
             sliders::NormalTier::SixPackAbs => 3,
             sliders::NormalTier::Heavy => 4,
         };
+        let lead = &self.sliders.leads[active_slot];
         pause_mod_settings::sync_body_studio_state(
-            names,
-            0,
+            fem_names,
+            fem_idx,
+            male_names,
+            male_idx,
             tier_idx,
             self.sliders.uncapped,
-            true,
+            wardrobe_naked::keep_naked_on_exit(),
+            lead.jiggle_mirror_all,
+            height::jiggle_to_x100(lead.breast_jiggle()),
         );
         pause_mod_settings::sync_obody_state(
             true,
@@ -6790,6 +6858,57 @@ impl Wardrobe {
         );
     }
 
+    fn apply_pause_preset_for_slot(&mut self, g: &Game<'_>, slot: usize, idx: usize) {
+        let is_male = slot == 0;
+        if idx == 0 {
+            self.sliders.leads[slot].clear();
+        } else {
+            let starters: Vec<&sliders::StarterPreset> = sliders::STARTER_PRESETS
+                .iter()
+                .filter(|p| p.is_male == is_male)
+                .collect();
+            let user_p: Vec<&sliders::VicbbePreset> = self
+                .vicbbe_presets
+                .iter()
+                .filter(|p| p.is_male == is_male)
+                .collect();
+            let p_idx = idx - 1;
+            if let Some(st) = starters.get(p_idx) {
+                if st.uncapped {
+                    self.sliders.uncapped = true;
+                }
+                self.sliders.leads[slot].apply_starter(st);
+            } else if let Some(vp) = user_p.get(p_idx.saturating_sub(starters.len())) {
+                if vp.uncapped {
+                    self.sliders.uncapped = true;
+                }
+                self.sliders.leads[slot].apply_vicbbe_preset(vp);
+            }
+        }
+        // CRITICAL (Bug 5b fix): ALWAYS sync lock-free atomics BEFORE applying to the live ped so
+        // `hook_apply_bodyshape` keeps the new preset on every subsequent frame instead of wiping it!
+        self.sliders.sync_atomics();
+        self.write_sliders(g);
+        let _ = self.apply_sliders_now(g, slot);
+        if let Ok(player) = g.player() {
+            let active_is_male = upstream_rva::local_player_is_male().unwrap_or_else(|| {
+                player
+                    .model()
+                    .ok()
+                    .is_some_and(|m| m.hash() == LEAD_MAN.hash())
+            });
+            if active_is_male == is_male {
+                let _ = sliders::apply_to_ped(
+                    player.entity().address(),
+                    is_male,
+                    self.sliders.uncapped,
+                    &self.sliders.leads[slot],
+                );
+            }
+        }
+        self.sync_pause_mod_settings_state(g);
+    }
+
     fn tick_pause_mod_settings(&mut self, g: &Game<'_>) {
         let actions = pause_mod_settings::drain_actions();
         if actions.is_empty() {
@@ -6799,49 +6918,20 @@ impl Wardrobe {
             match act {
                 pause_mod_settings::PauseModAction::SwapCharacter(idx) => {
                     self.swap_female_character(g, idx as u8);
-                    pause_mod_settings::sync_character_swap_idx(idx);
                 }
-                pause_mod_settings::PauseModAction::ApplyBodyPreset(idx) => {
-                    let Ok(player) = g.player() else { continue };
-                    let is_male = player
-                        .model()
-                        .ok()
-                        .is_some_and(|m| !catalog::is_female(sets::archetype_of(m)).unwrap_or(false));
-                    let slot = if is_male { 0 } else { 1 };
-                    let addr = player.entity().address();
-                    if idx == 0 {
-                        self.sliders.leads[slot] = sliders::CharacterSliders::default();
-                    } else {
-                        let starters: Vec<&sliders::StarterPreset> = sliders::STARTER_PRESETS
-                            .iter()
-                            .filter(|p| p.is_male == is_male)
-                            .collect();
-                        let user_p: Vec<&sliders::VicbbePreset> = self
-                            .vicbbe_presets
-                            .iter()
-                            .filter(|p| p.is_male == is_male)
-                            .collect();
-                        let p_idx = idx - 1;
-                        if let Some(st) = starters.get(p_idx) {
-                            self.sliders.leads[slot].apply_starter(st);
-                        } else if let Some(vp) = user_p.get(p_idx.saturating_sub(starters.len())) {
-                            self.sliders.leads[slot].apply_vicbbe_preset(vp);
-                        }
-                    }
-                    let _ = sliders::apply_to_ped(
-                        addr,
-                        is_male,
-                        self.sliders.uncapped,
-                        &self.sliders.leads[slot],
-                    );
-                    self.write_sliders(g);
+                pause_mod_settings::PauseModAction::ApplyFemalePreset(idx) => {
+                    self.apply_pause_preset_for_slot(g, 1, idx);
+                }
+                pause_mod_settings::PauseModAction::ApplyMalePreset(idx) => {
+                    self.apply_pause_preset_for_slot(g, 0, idx);
                 }
                 pause_mod_settings::PauseModAction::SetNormalTier(idx) => {
-                    let is_male = g
-                        .player()
-                        .ok()
-                        .and_then(|p| p.model().ok())
-                        .is_some_and(|m| !catalog::is_female(sets::archetype_of(m)).unwrap_or(false));
+                    let is_male = upstream_rva::local_player_is_male().unwrap_or_else(|| {
+                        g.player()
+                            .ok()
+                            .and_then(|p| p.model().ok())
+                            .is_some_and(|m| m.hash() == LEAD_MAN.hash())
+                    });
                     let slot = if is_male { 0 } else { 1 };
                     let tier = match idx {
                         1 => sliders::NormalTier::Smooth,
@@ -6851,21 +6941,41 @@ impl Wardrobe {
                         _ => sliders::NormalTier::Auto,
                     };
                     self.sliders.leads[slot].normal_tier = tier;
-                    if let Ok(player) = g.player() {
-                        let _ = sliders::apply_to_ped(
-                            player.entity().address(),
-                            is_male,
-                            self.sliders.uncapped,
-                            &self.sliders.leads[slot],
-                        );
-                    }
+                    self.sliders.sync_atomics();
                     self.write_sliders(g);
+                    let _ = self.apply_sliders_now(g, slot);
                 }
                 pause_mod_settings::PauseModAction::SetUncapped(on) => {
                     self.sliders.uncapped = on;
+                    self.sliders.sync_atomics();
                     self.write_sliders(g);
                 }
-                pause_mod_settings::PauseModAction::SetKeepNaked(_on) => {}
+                pause_mod_settings::PauseModAction::SetKeepNaked(on) => {
+                    wardrobe_naked::set_keep_naked_on_exit(on);
+                }
+                pause_mod_settings::PauseModAction::SetJiggleMirrorAll(on) => {
+                    for slot in 0..2 {
+                        self.sliders.leads[slot].set_jiggle_mirror_all(on);
+                    }
+                    self.sliders.sync_atomics();
+                    self.write_sliders(g);
+                }
+                pause_mod_settings::PauseModAction::SetMasterJiggleX100(x100) => {
+                    let is_male = upstream_rva::local_player_is_male().unwrap_or_else(|| {
+                        g.player()
+                            .ok()
+                            .and_then(|p| p.model().ok())
+                            .is_some_and(|m| m.hash() == LEAD_MAN.hash())
+                    });
+                    let slot = if is_male { 0 } else { 1 };
+                    let jm = height::jiggle_from_x100(x100);
+                    self.native_jiggle_preview = None;
+                    self.sliders.leads[slot].set_breast_jiggle(jm);
+                    self.sliders.sync_atomics();
+                    self.write_sliders(g);
+                    let (body_m, head_m, _) = self.effective_scales(slot);
+                    let _ = self.apply_scales_now(g, slot, body_m, head_m, jm, true);
+                }
                 pause_mod_settings::PauseModAction::SetObodyEnabled(_on) => {}
                 pause_mod_settings::PauseModAction::SetObodyRangeMeters(m) => {
                     self.obody_cfg.max_target_dist_m = m.clamp(6.0, 20.0);
@@ -6878,6 +6988,7 @@ impl Wardrobe {
                 pause_mod_settings::PauseModAction::SetObodyWorldAuto(on) => {
                     self.obody_cfg.auto_distribute = on;
                     self.sliders.obody_world_auto = on;
+                    self.sliders.sync_atomics();
                     self.write_obody_config(g);
                     self.write_sliders(g);
                 }
@@ -7257,7 +7368,7 @@ impl Wardrobe {
             3 => {
                 // Save Preset For This NPC Model (`obody.json`)
                 if t.is_player {
-                    let slot = if t.is_male { 0 } else { 1 };
+                    let _slot = if t.is_male { 0 } else { 1 };
                     self.sliders.sync_atomics();
                     self.write_sliders(g);
                     say(g, &format!("VI OBody: saved {} body sliders", t.display_name));
@@ -7590,23 +7701,38 @@ impl Wardrobe {
         Ok(())
     }
 
+    /// True in-place Lucia -> Mandy / Vicki character replacement (verbatim `bbc-mods` `swap/`
+    /// hooks!), keeping Lucia as the true player ped so Safehouse Wardrobe, story missions, and
+    /// all clothing/body mods stay 100% functional!
     fn swap_female_character(&mut self, g: &Game<'_>, target: u8) {
-        match target {
-            0 => {
-                if g.player_model_changed() {
-                    let _ = g.restore_player_model();
+        let idx = (target as usize).min(2);
+        let label = match idx {
+            1 => "Mandy",
+            2 => "Vicki",
+            _ => "Lucia (herself)",
+        };
+        if char_swap::is_installed() {
+            char_swap::set_lucia_choice(idx);
+            say(g, &format!("Character Swap (In-Place): Lucia plays as {label}"));
+        } else {
+            // Only fall back to `set_player_model` on non-Windows tests or if hooks didn't install.
+            match idx {
+                0 => {
+                    if g.player_model_changed() {
+                        let _ = g.restore_player_model();
+                    }
+                    say(g, "Character Swap: Lucia (default)");
                 }
-                say(g, "Character Swap: Lucia (default)");
+                1 => {
+                    let _ = g.set_player_model(LEAD_MANDY);
+                    say(g, "Character Swap: Mandy");
+                }
+                2 => {
+                    let _ = g.set_player_model(LEAD_VICKI);
+                    say(g, "Character Swap: Vicki");
+                }
+                _ => {}
             }
-            1 => {
-                let _ = g.set_player_model(LEAD_MANDY);
-                say(g, "Character Swap: Mandy");
-            }
-            2 => {
-                let _ = g.set_player_model(LEAD_VICKI);
-                say(g, "Character Swap: Vicki");
-            }
-            _ => {}
         }
     }
 
@@ -7677,9 +7803,22 @@ impl Wardrobe {
         let hm = height::clamp_head(head_mult);
         let jm = height::clamp_jiggle(jiggle_mult);
         height::set_slot_scales(slot, m, hm, jm);
+        let eff_zones = if self.native_jiggle_preview.is_some_and(|(s, _)| s == slot) {
+            if self.sliders.leads[slot].jiggle_mirror_all {
+                [jm; height::NUM_JIGGLE_ZONES]
+            } else {
+                let mut z = self.sliders.leads[slot].effective_jiggle_zones();
+                z[0] = jm;
+                z
+            }
+        } else {
+            self.sliders.leads[slot].effective_jiggle_zones()
+        };
+        height::set_slot_jiggle_zones(slot, eff_zones);
+        let any_jiggle_custom = eff_zones.iter().any(|&v| !height::is_vanilla_jiggle(v));
         let all_vanilla = height::is_vanilla(m)
             && height::is_vanilla_head(hm)
-            && height::is_vanilla_jiggle(jm)
+            && !any_jiggle_custom
             && !face_sculpt::is_slot_active(slot)
             && !height::has_align_offset(slot)
             && height::get_auto_align_mm(slot) == [0, 0, 0];
@@ -7806,6 +7945,7 @@ impl Wardrobe {
         let active0 = !height::is_vanilla(s0.0)
             || !height::is_vanilla_head(s0.1)
             || !height::is_vanilla_jiggle(s0.2)
+            || height::slot_has_custom_jiggle(0)
             || face_sculpt::is_slot_active(0)
             || height::has_align_offset(0)
             || height::get_auto_align_mm(0) != [0, 0, 0]
@@ -7813,6 +7953,7 @@ impl Wardrobe {
         let active1 = !height::is_vanilla(s1.0)
             || !height::is_vanilla_head(s1.1)
             || !height::is_vanilla_jiggle(s1.2)
+            || height::slot_has_custom_jiggle(1)
             || face_sculpt::is_slot_active(1)
             || height::has_align_offset(1)
             || height::get_auto_align_mm(1) != [0, 0, 0]
@@ -8344,57 +8485,137 @@ impl Wardrobe {
     fn jiggle_edit_page(&self, g: &Game<'_>) -> Page {
         let slot = self.slider_slot(g);
         let who = if slot == 0 { "Jason" } else { "Lucia" };
-        let cur = self.sliders.leads[slot].breast_jiggle();
+        let lead = &self.sliders.leads[slot];
+        let cur = lead.breast_jiggle();
+        let mirror = lead.jiggle_mirror_all;
         let val_text = height::format_jiggle_scale(cur);
         let desc = format!(
-            "Current breast jiggle physics for {who}: {val_text} (range 0% Off to 250% Maximum; 100% = Vanilla). Scales live SEC_L/R_Full_Breast & SEC_L/R_Mid_Breast motion cleanly in both free roam and intimacy (100% CBBE / vi_body compatible)."
+            "Current jiggle physics for {who}: {val_text} (range 0% Off to 250% Maximum; 100% = Vanilla). Mirrors across ALL 5 jiggle zones (Breasts, Butt/Glutes, Thighs, Belly/Stomach, Male Genitals) when Mirror All Parts is On, or tune each part individually (100% CBBE / vi_body compatible)."
         );
         let mut rows = alloc::vec![
-            Row::action("Increase +25%").detail(val_text.clone()).description(desc.clone()),
-            Row::action("Decrease -25%").detail(val_text.clone()).description(desc.clone()),
-            Row::action("Restore Breast Jiggle to Vanilla (100%)")
-                .detail(if height::is_vanilla_jiggle(cur) { String::from("Active") } else { val_text })
-                .description(format!(
-                    "Resets {who}'s breast jiggle physics back to Vanilla (100%)."
+            Row::action("Mirror to All Jiggle Parts")
+                .detail(if mirror { "On (All 5 Parts)" } else { "Off (Per-Part)" })
+                .description(String::from(
+                    "On: Master Jiggle mirrors identically to Breasts, Butt/Glutes, Thighs, Belly/Stomach & Male Genitals. Off: customize each jiggle part individually below.",
                 )),
+            Row::action("Master Jiggle +25%").detail(val_text.clone()).description(desc.clone()),
+            Row::action("Master Jiggle -25%").detail(val_text.clone()).description(desc.clone()),
+            Row::action("Restore All Jiggle to Vanilla (100%)")
+                .detail(if !lead.has_custom_breast_jiggle() { String::from("Active") } else { val_text })
+                .description(format!(
+                    "Resets all 5 jiggle zones on {who} back to Vanilla (100%)."
+                )),
+            Row::action("Butt / Glutes Jiggle (cycle +25%)")
+                .detail(height::format_jiggle_scale(lead.jiggle_zone(height::JiggleZone::Butt)))
+                .description(String::from("Cycle Butt / Glutes jiggle physics (0%..250%; detaches from Mirror All).")),
+            Row::action("Thighs Jiggle (cycle +25%)")
+                .detail(height::format_jiggle_scale(lead.jiggle_zone(height::JiggleZone::Thighs)))
+                .description(String::from("Cycle Thighs jiggle physics (0%..250%; detaches from Mirror All).")),
+            Row::action("Belly / Stomach Jiggle (cycle +25%)")
+                .detail(height::format_jiggle_scale(lead.jiggle_zone(height::JiggleZone::Belly)))
+                .description(String::from("Cycle Belly / Stomach jiggle physics (0%..250%; detaches from Mirror All).")),
+            Row::action("Genitals Jiggle (Male, cycle +25%)")
+                .detail(height::format_jiggle_scale(lead.jiggle_zone(height::JiggleZone::Genitals)))
+                .description(String::from("Cycle Male Genitals jiggle physics (0%..250%; detaches from Mirror All).")),
         ];
         for &(x100, label) in height::JIGGLE_PRESETS.iter().skip(1) {
             let val = height::jiggle_from_x100(x100);
-            let mut r = Row::action(label).description(format!("Set {who}'s breast jiggle to {label}."));
+            let mut r = Row::action(label).description(format!("Set {who}'s master jiggle to {label}."));
             if (cur - val).abs() < 0.005 {
                 r = r.detail("Active");
             }
             rows.push(r);
         }
-        page(JIGGLE_EDIT, &format!("Breast jiggle: {who}"), rows)
+        page(JIGGLE_EDIT, &format!("Jiggle physics (All Parts): {who}"), rows)
     }
 
     fn jiggle_edit_event(&mut self, g: &Game<'_>, menu: &mut Menu, row: usize) {
         let slot = self.slider_slot(g);
         let who = if slot == 0 { "Jason" } else { "Lucia" };
         let cur = self.sliders.leads[slot].breast_jiggle();
-        let next = match row {
-            0 => height::step_jiggle(cur, 0.25),
-            1 => height::step_jiggle(cur, -0.25),
-            2 => height::VANILLA_SCALE,
-            r if r >= 3 && r - 2 < height::JIGGLE_PRESETS.len() => {
-                height::jiggle_from_x100(height::JIGGLE_PRESETS[r - 2].0)
+        let cycle_zone = |cur_z: f32| -> f32 {
+            let x = height::jiggle_to_x100(cur_z);
+            let next_x = if x >= 250 { 0 } else { x + 25 };
+            height::jiggle_from_x100(next_x)
+        };
+        match row {
+            0 => {
+                let next_m = !self.sliders.leads[slot].jiggle_mirror_all;
+                self.sliders.leads[slot].set_jiggle_mirror_all(next_m);
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+                let (body_m, head_m, jig_m) = self.effective_scales(slot);
+                let _ = self.apply_scales_now(g, slot, body_m, head_m, jig_m, true);
+                say(
+                    g,
+                    if next_m {
+                        "Jiggle: mirroring Master Jiggle to ALL 5 body parts"
+                    } else {
+                        "Jiggle: per-part independent mode active"
+                    },
+                );
+            }
+            1 | 2 | 3 => {
+                let next = match row {
+                    1 => height::step_jiggle(cur, 0.25),
+                    2 => height::step_jiggle(cur, -0.25),
+                    _ => height::VANILLA_SCALE,
+                };
+                self.native_jiggle_preview = None;
+                if row == 3 {
+                    self.sliders.leads[slot].reset_breast_jiggle();
+                } else {
+                    self.sliders.leads[slot].set_breast_jiggle(next);
+                }
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+                let (body_m, head_m, _) = self.effective_scales(slot);
+                let _ = self.apply_scales_now(g, slot, body_m, head_m, next, true);
+                if height::is_vanilla_jiggle(next) {
+                    if !self.sliders.leads[slot].has_any_scale_override() {
+                        self.height_apply_logged[slot] = false;
+                    }
+                    say(g, &format!("Restored {who}'s jiggle to Vanilla (100%)"));
+                } else {
+                    say(g, &format!("{who} jiggle: {}%", height::jiggle_to_x100(next)));
+                }
+            }
+            4..=7 => {
+                let zone = match row {
+                    4 => height::JiggleZone::Butt,
+                    5 => height::JiggleZone::Thighs,
+                    6 => height::JiggleZone::Belly,
+                    _ => height::JiggleZone::Genitals,
+                };
+                let cur_z = self.sliders.leads[slot].jiggle_zone(zone);
+                let next_z = cycle_zone(cur_z);
+                self.sliders.leads[slot].set_jiggle_zone(zone, next_z);
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+                let (body_m, head_m, jig_m) = self.effective_scales(slot);
+                let _ = self.apply_scales_now(g, slot, body_m, head_m, jig_m, true);
+                say(
+                    g,
+                    &format!(
+                        "{who} {} jiggle: {}",
+                        zone.label(),
+                        height::format_jiggle_scale(next_z)
+                    ),
+                );
+            }
+            r if r >= 8 && r - 7 < height::JIGGLE_PRESETS.len() => {
+                let next = height::jiggle_from_x100(height::JIGGLE_PRESETS[r - 7].0);
+                self.native_jiggle_preview = None;
+                self.sliders.leads[slot].set_breast_jiggle(next);
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+                let (body_m, head_m, _) = self.effective_scales(slot);
+                let _ = self.apply_scales_now(g, slot, body_m, head_m, next, true);
+                say(g, &format!("{who} jiggle: {}%", height::jiggle_to_x100(next)));
             }
             _ => return,
-        };
-        self.native_jiggle_preview = None;
-        self.sliders.leads[slot].set_breast_jiggle(next);
-        self.write_sliders(g);
-        let (body_m, head_m, _) = self.effective_scales(slot);
-        let _ = self.apply_scales_now(g, slot, body_m, head_m, next, true);
-        if height::is_vanilla_jiggle(next) {
-            if !self.sliders.leads[slot].has_any_scale_override() {
-                self.height_apply_logged[slot] = false;
-            }
-            say(g, &format!("Restored {who}'s breast jiggle to Vanilla (100%)"));
-        } else {
-            say(g, &format!("{who} breast jiggle: {}%", height::jiggle_to_x100(next)));
         }
+        self.sync_pause_mod_settings_state(g);
         let updated = self.jiggle_edit_page(g);
         if let Some(p) = menu.page_mut() {
             p.set_rows(updated.rows);
@@ -9257,6 +9478,7 @@ impl Wardrobe {
             .unwrap_or(0);
         if cur != 0 && cur != self.native_last_model {
             self.sync_native_wardrobe(g);
+            self.sync_pause_mod_settings_state(g);
         }
     }
 
@@ -9573,18 +9795,17 @@ impl Wardrobe {
         }
     }
 
-    fn handle_body_studio_step(&mut self, g: &Game<'_>, row: usize, right: bool) {
+    fn handle_body_studio_step(&mut self, g: &Game<'_>, row: usize, right: bool, fine: bool) {
         let Some(entry) = self.native_bs_entries.get(row).cloned() else {
             return;
         };
-        let model = g
-            .player()
-            .ok()
-            .and_then(|p| p.model().ok())
-            .map(|m| m.hash())
-            .unwrap_or(0);
-        let slot = if model == LEAD_MAN.hash() { 0 } else { 1 };
-        let is_male = slot == 0;
+        let is_male = upstream_rva::local_player_is_male().unwrap_or_else(|| {
+            g.player()
+                .ok()
+                .and_then(|p| p.model().ok())
+                .is_some_and(|m| m.hash() == LEAD_MAN.hash())
+        });
+        let slot = if is_male { 0 } else { 1 };
         match entry {
             wardrobe_native::NativeEntry::BodyPresetCycle { .. } => {
                 let presets = self.obody_preset_entries(is_male);
@@ -9626,6 +9847,7 @@ impl Wardrobe {
                     );
                 }
                 self.refresh_all_bs_slider_labels(slot);
+                self.sync_pause_mod_settings_state(g);
             }
             wardrobe_native::NativeEntry::BodySlider { channel_idx, .. } => {
                 let Some(ch) = sliders::CHANNELS.get(channel_idx) else {
@@ -9633,7 +9855,8 @@ impl Wardrobe {
                 };
                 let (lo, hi) = ch.range(self.sliders.uncapped);
                 let cur = self.sliders.leads[slot].get(ch.id);
-                let step = if right { 0.05 } else { -0.05 };
+                let mag = if fine { 0.02 } else { 0.10 };
+                let step = if right { mag } else { -mag };
                 let next = (cur + step).clamp(lo, hi);
                 self.sliders.leads[slot].set(ch.id, next);
                 self.sliders.sync_atomics();
@@ -9674,12 +9897,57 @@ impl Wardrobe {
                     row,
                     &format!("Skin Normals: {} (L/R)", next.label()),
                 );
+                self.sync_pause_mod_settings_state(g);
             }
             wardrobe_native::NativeEntry::BodyUncappedToggle { .. } => {
                 self.sliders.uncapped = !self.sliders.uncapped;
                 self.sliders.sync_atomics();
                 self.write_sliders(g);
                 self.refresh_all_bs_slider_labels(slot);
+                self.sync_pause_mod_settings_state(g);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_body_studio_reset_row(&mut self, g: &Game<'_>, row: usize) {
+        let Some(entry) = self.native_bs_entries.get(row).cloned() else {
+            return;
+        };
+        let is_male = upstream_rva::local_player_is_male().unwrap_or_else(|| {
+            g.player()
+                .ok()
+                .and_then(|p| p.model().ok())
+                .is_some_and(|m| m.hash() == LEAD_MAN.hash())
+        });
+        let slot = if is_male { 0 } else { 1 };
+        match entry {
+            wardrobe_native::NativeEntry::BodySlider { channel_idx, .. } => {
+                if let Some(ch) = sliders::CHANNELS.get(channel_idx) {
+                    let (lo, hi) = ch.range(self.sliders.uncapped);
+                    self.sliders.leads[slot].set(ch.id, 0.0);
+                    self.sliders.sync_atomics();
+                    self.write_sliders(g);
+                    if let Ok(me) = g.player() {
+                        let _ = sliders::apply_to_ped(
+                            me.entity().address(),
+                            is_male,
+                            self.sliders.uncapped,
+                            &self.sliders.leads[slot],
+                        );
+                    }
+                    let bar = wardrobe_native::slider_bar(0.0, lo, hi);
+                    wardrobe_native::update_bs_row_label_live(
+                        row,
+                        &format!("{}: {bar} +0%", ch.label),
+                    );
+                }
+            }
+            wardrobe_native::NativeEntry::BodyNormalTierCycle { .. } => {
+                self.sliders.leads[slot].normal_tier = sliders::NormalTier::Auto;
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+                wardrobe_native::update_bs_row_label_live(row, "Skin Normals: Auto (L/R)");
             }
             _ => {}
         }
@@ -9810,8 +10078,19 @@ impl Wardrobe {
                         );
                     }
                 }
-                wardrobe_native::PendingCommand::BodyStudioStep { row, right } => {
-                    self.handle_body_studio_step(g, row, right);
+                wardrobe_native::PendingCommand::BodyStudioStep { row, right, fine } => {
+                    self.handle_body_studio_step(g, row, right, fine);
+                }
+                wardrobe_native::PendingCommand::BodyStudioQuickSave => {
+                    let slot = self.slider_slot(g);
+                    self.sliders.sync_atomics();
+                    self.write_sliders(g);
+                    self.sync_pause_mod_settings_state(g);
+                    let who = if slot == 0 { "Jason" } else { "Lucia" };
+                    say(g, &format!("Body Studio: saved {who}'s sliders"));
+                }
+                wardrobe_native::PendingCommand::BodyStudioResetRow { row } => {
+                    self.handle_body_studio_reset_row(g, row);
                 }
                 wardrobe_native::PendingCommand::EquipNaked => {
                     if let Ok((who, base)) = self.current(g) {
@@ -9928,8 +10207,10 @@ impl Wardrobe {
                             if commit {
                                 self.native_jiggle_preview = None;
                                 self.sliders.leads[slot].set_breast_jiggle(jmult);
+                                self.sliders.sync_atomics();
                                 self.write_sliders(g);
                                 let _ = self.apply_scales_now(g, slot, body_m, head_m, jmult, true);
+                                self.sync_pause_mod_settings_state(g);
                                 let who_name = if slot == 0 { "Jason" } else { "Lucia" };
                                 if height::is_vanilla_jiggle(jmult) {
                                     if !self.sliders.leads[slot].has_any_scale_override() {
@@ -10140,22 +10421,22 @@ impl Wardrobe {
                         }
                         wardrobe_native::NativeEntry::BodyPresetCycle { .. } => {
                             if commit {
-                                self.handle_body_studio_step(g, idx, true);
+                                self.handle_body_studio_step(g, idx, true, false);
                             }
                         }
                         wardrobe_native::NativeEntry::BodySlider { .. } => {
                             if commit {
-                                self.handle_body_studio_step(g, idx, true);
+                                self.handle_body_studio_step(g, idx, true, false);
                             }
                         }
                         wardrobe_native::NativeEntry::BodyNormalTierCycle { .. } => {
                             if commit {
-                                self.handle_body_studio_step(g, idx, true);
+                                self.handle_body_studio_step(g, idx, true, false);
                             }
                         }
                         wardrobe_native::NativeEntry::BodyUncappedToggle { .. } => {
                             if commit {
-                                self.handle_body_studio_step(g, idx, true);
+                                self.handle_body_studio_step(g, idx, true, false);
                             }
                         }
                         wardrobe_native::NativeEntry::SaveNewBodyPreset { .. }
@@ -10209,8 +10490,14 @@ impl Wardrobe {
                             }
                         }
                         wardrobe_native::NativeEntry::MandyVicki { idx, .. } => {
+                            // On Windows runtime, `wardrobe_native` dispatches `Mandy and Vicki`
+                            // focus/select directly into verbatim `mandy_vicki::on_mv_focus/select`
+                            // (atomic clothing composer + `char_swap::load_wardrobe_pack` on
+                            // `scrThread::UpdateAll`). Skip duplicate `self.change` to prevent fighting!
+                            #[cfg(not(all(not(test), target_os = "windows", target_arch = "x86_64")))]
                             if let Some(mv) = mandy_vicki::MV_CATALOG.get(idx) {
-                                let mut items: Vec<Item> = if mv.full_outfit {
+                                let is_full = mv.strip_slots.len() == wardrobe_naked::FULL_NAKED_STRIP.len();
+                                let mut items: Vec<Item> = if is_full {
                                     base.iter()
                                         .copied()
                                         .filter(|old| {
@@ -10222,11 +10509,11 @@ impl Wardrobe {
                                 } else {
                                     base.clone()
                                 };
-                                for &h in mv.pieces {
+                                for &(h, _slot) in mv.pieces {
                                     items.retain(|it| it.hash != h);
                                     items.push(Item {
                                         hash: h,
-                                        variant: mandy_vicki::BASE_VARIANT,
+                                        variant: wardrobe_naked::BASE_VARIANT,
                                     });
                                 }
                                 let filtered = self.apply_cbbe_compat_filter(&base, items);
@@ -10244,6 +10531,7 @@ impl Wardrobe {
                                     format!("Wardrobe: {}", mv.label),
                                 );
                             }
+                            let _ = idx;
                         }
                         wardrobe_native::NativeEntry::ClearBodyShapeMorphs { .. } => {
                             if commit {

@@ -1,7 +1,8 @@
 //! Native GTA VI Start / Pause Menu -> **Mod Settings** integration.
 //!
 //! 1:1 `no_std` port of `fxceless/bbc-mods` (`pause_entries.rs`, `native_screen.rs`,
-//! `switches.rs`, GPL-3.0-or-later). Auto-yields cleanly if `bbc_mods.dll` is loaded.
+//! `switches.rs`, GPL-3.0-or-later) + `fxceless/VICBBE` (`mod_settings.rs`).
+//! Auto-yields cleanly if `bbc_mods.dll` is loaded.
 
 pub(crate) mod native_screen;
 pub(crate) mod pause_entries;
@@ -13,17 +14,24 @@ use alloc::vec::Vec;
 use core::ffi::c_char;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use viper_rt::sys::Mutex;
+use crate::upstream_rva::SyncMutex as Mutex;
 
-/// Actions triggered from Pause Menu -> Mod Settings, drained safely on the script thread.
+/// Actions triggered from Pause Menu -> Mod Settings, drained on BOTH `scrThread::UpdateAll`
+/// and VIper's script tick so preset / swap / jiggle edits apply live immediately!
 #[derive(Clone, Debug, PartialEq)]
 pub enum PauseModAction {
-    /// 0 = Lucia, 1 = Mandy, 2 = Vicki
+    /// 0 = Lucia, 1 = Mandy, 2 = Vicki (true in-place `char_swap` replacement).
     SwapCharacter(usize),
-    ApplyBodyPreset(usize),
+    /// Strictly gender-isolated female preset (`slot = 1`: Lucia / Mandy / Vicki).
+    ApplyFemalePreset(usize),
+    /// Strictly gender-isolated male preset (`slot = 0`: Jason).
+    ApplyMalePreset(usize),
     SetNormalTier(usize),
     SetUncapped(bool),
     SetKeepNaked(bool),
+    SetJiggleMirrorAll(bool),
+    /// Master jiggle percentage (`0..=250`, `100` = Vanilla).
+    SetMasterJiggleX100(u16),
     SetObodyEnabled(bool),
     SetObodyRangeMeters(f32),
     SetObodyHoldStill(bool),
@@ -37,13 +45,18 @@ pub enum PauseModAction {
 static ACTION_QUEUE: Mutex<Vec<PauseModAction>> = Mutex::new(Vec::new());
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
-// Cached UI state mirrored from script thread for instant lock-free reads inside Pause Menu callbacks.
-static CHAR_SWAP_IDX: AtomicUsize = AtomicUsize::new(0); // 0=Lucia, 1=Mandy, 2=Vicki
-static BODY_PRESET_IDX: AtomicUsize = AtomicUsize::new(0);
-static BODY_PRESET_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+// Strictly gender-separated preset lists & indices so Lucia NEVER sees Jason's preset
+// and Jason NEVER sees Lucia's preset!
+static FEMALE_PRESET_IDX: AtomicUsize = AtomicUsize::new(0);
+static FEMALE_PRESET_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MALE_PRESET_IDX: AtomicUsize = AtomicUsize::new(0);
+static MALE_PRESET_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 static NORMAL_TIER_IDX: AtomicUsize = AtomicUsize::new(0);
 static UNCAPPED_ON: AtomicBool = AtomicBool::new(false);
 static KEEP_NAKED_ON: AtomicBool = AtomicBool::new(true);
+static JIGGLE_MIRROR_ALL: AtomicBool = AtomicBool::new(true);
+static JIGGLE_IDX: AtomicUsize = AtomicUsize::new(4); // index 4 = 100% (Vanilla)
 
 static OBODY_ENABLED: AtomicBool = AtomicBool::new(true);
 static OBODY_RANGE_IDX: AtomicUsize = AtomicUsize::new(3); // 12 m default
@@ -51,6 +64,21 @@ static OBODY_HOLD_STILL: AtomicBool = AtomicBool::new(true);
 static OBODY_WORLD_AUTO: AtomicBool = AtomicBool::new(false);
 static OBODY_KB_IDX: AtomicUsize = AtomicUsize::new(0); // 'O'
 static OBODY_PAD_IDX: AtomicUsize = AtomicUsize::new(0); // LB + D-Pad Down
+
+const JIGGLE_STEPS_X100: [u16; 11] = [0, 25, 50, 75, 100, 125, 150, 175, 200, 225, 250];
+const JIGGLE_STEP_LABELS: [&str; 11] = [
+    "0% (Off / Frozen)",
+    "25% (Very Firm)",
+    "50% (Firm)",
+    "75% (Subtle)",
+    "100% (Vanilla)",
+    "125% (Soft)",
+    "150% (Bouncy)",
+    "175% (Very Bouncy)",
+    "200% (High)",
+    "225% (Very High)",
+    "250% (Maximum)",
+];
 
 const STARE_RANGES_M: [f32; 8] = [6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0];
 const STARE_RANGE_LABELS: [&str; 8] = ["6 m", "8 m", "10 m", "12 m", "14 m", "16 m", "18 m", "20 m"];
@@ -87,21 +115,38 @@ pub fn drain_actions() -> Vec<PauseModAction> {
 }
 
 pub fn sync_character_swap_idx(idx: usize) {
-    CHAR_SWAP_IDX.store(idx.min(2), Ordering::Release);
+    crate::char_swap::set_lucia_choice(idx.min(2));
 }
 
+/// Syncs BOTH female (`Lucia / Mandy / Vicki`) and male (`Jason`) preset lists and indices
+/// independently so Pause Menu -> Mod Settings NEVER mixes genders!
 pub fn sync_body_studio_state(
-    preset_names: Vec<String>,
-    preset_idx: usize,
+    female_preset_names: Vec<String>,
+    female_preset_idx: usize,
+    male_preset_names: Vec<String>,
+    male_preset_idx: usize,
     normal_tier_idx: usize,
     uncapped: bool,
     keep_naked: bool,
+    jiggle_mirror_all: bool,
+    master_jiggle_x100: u16,
 ) {
-    *BODY_PRESET_NAMES.lock() = preset_names;
-    BODY_PRESET_IDX.store(preset_idx, Ordering::Release);
+    *FEMALE_PRESET_NAMES.lock() = female_preset_names;
+    FEMALE_PRESET_IDX.store(female_preset_idx, Ordering::Release);
+    *MALE_PRESET_NAMES.lock() = male_preset_names;
+    MALE_PRESET_IDX.store(male_preset_idx, Ordering::Release);
     NORMAL_TIER_IDX.store(normal_tier_idx.min(4), Ordering::Release);
     UNCAPPED_ON.store(uncapped, Ordering::Release);
     KEEP_NAKED_ON.store(keep_naked, Ordering::Release);
+    crate::wardrobe_naked::set_keep_naked_on_exit(keep_naked);
+    JIGGLE_MIRROR_ALL.store(jiggle_mirror_all, Ordering::Release);
+    let j_idx = JIGGLE_STEPS_X100
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, v)| v.abs_diff(master_jiggle_x100))
+        .map(|(i, _)| i)
+        .unwrap_or(4);
+    JIGGLE_IDX.store(j_idx, Ordering::Release);
 }
 
 pub fn sync_obody_state(
@@ -141,56 +186,134 @@ fn register_all_tabs() {
         return;
     }
 
-    // 1. Character Swap tab (1:1 bbc-mods: Lucia plays as Lucia / Mandy / Vicki)
+    // 1. Character Swap tab (1:1 `bbc-mods`: true in-place replacement keeping Safehouse Wardrobe!)
     fn char_values() -> Vec<String> {
         vec![
-            String::from("Lucia"),
+            String::from("Lucia (herself)"),
             String::from("Mandy"),
             String::from("Vicki"),
         ]
     }
     fn char_get() -> usize {
-        CHAR_SWAP_IDX.load(Ordering::Acquire).min(2)
+        crate::char_swap::lucia_choice().min(2)
     }
     fn char_set(idx: usize) {
         let idx = idx.min(2);
-        CHAR_SWAP_IDX.store(idx, Ordering::Release);
+        // Apply immediately via verbatim `bbc-mods` in-place `char_swap` hooks (NO `set_player_model`!)
+        crate::char_swap::set_lucia_choice(idx);
         push_action(PauseModAction::SwapCharacter(idx));
     }
     switches::register_choice(
         "Character Swap",
         "swap.lucia_as",
         "Lucia plays as",
-        "Swap Lucia between Lucia, Mandy, and Vicki with full body, skin, and wardrobe support.",
+        "True in-place character replacement for Lucia (Lucia / Mandy / Vicki) with full Safehouse Wardrobe support.",
         char_values,
         char_get,
         char_set,
     );
 
-    // 2. Body Studio tab (1:1 VICBBE)
-    fn preset_values() -> Vec<String> {
-        let g = BODY_PRESET_NAMES.lock();
+    fn swap_places_get() -> bool {
+        crate::char_swap::settings::swap_places()
+    }
+    fn swap_places_set(on: bool) {
+        crate::char_swap::settings::set_swap_places(on);
+    }
+    switches::register(
+        "Character Swap",
+        "swap.swap_places",
+        "Swap Places (NPC wears Lucia)",
+        "When playing as Mandy or Vicki, the swapped NPC takes Lucia's appearance in the world.",
+        swap_places_get,
+        swap_places_set,
+    );
+
+    // 2. Body Studio tab (1:1 `VICBBE`: strictly gender-isolated per-character preset pickers!)
+    fn fem_preset_values() -> Vec<String> {
+        let g = FEMALE_PRESET_NAMES.lock();
         if g.is_empty() {
             vec![String::from("Vanilla Stock")]
         } else {
             g.clone()
         }
     }
-    fn preset_get() -> usize {
-        BODY_PRESET_IDX.load(Ordering::Acquire)
+    fn fem_preset_get() -> usize {
+        FEMALE_PRESET_IDX.load(Ordering::Acquire)
     }
-    fn preset_set(idx: usize) {
-        BODY_PRESET_IDX.store(idx, Ordering::Release);
-        push_action(PauseModAction::ApplyBodyPreset(idx));
+    fn fem_preset_set(idx: usize) {
+        FEMALE_PRESET_IDX.store(idx, Ordering::Release);
+        push_action(PauseModAction::ApplyFemalePreset(idx));
     }
     switches::register_choice(
         "Body Studio",
-        "body.preset",
-        "CBBE / HIMBO Preset",
-        "Apply a gender-matched CBBE, VICBBE, or HIMBO body preset immediately.",
-        preset_values,
-        preset_get,
-        preset_set,
+        "body.preset_female",
+        "Lucia / Mandy / Vicki Preset",
+        "Apply a female CBBE / VICBBE body preset immediately to Lucia, Mandy, and Vicki.",
+        fem_preset_values,
+        fem_preset_get,
+        fem_preset_set,
+    );
+
+    fn male_preset_values() -> Vec<String> {
+        let g = MALE_PRESET_NAMES.lock();
+        if g.is_empty() {
+            vec![String::from("Vanilla Stock")]
+        } else {
+            g.clone()
+        }
+    }
+    fn male_preset_get() -> usize {
+        MALE_PRESET_IDX.load(Ordering::Acquire)
+    }
+    fn male_preset_set(idx: usize) {
+        MALE_PRESET_IDX.store(idx, Ordering::Release);
+        push_action(PauseModAction::ApplyMalePreset(idx));
+    }
+    switches::register_choice(
+        "Body Studio",
+        "body.preset_male",
+        "Jason Preset",
+        "Apply a male HIMBO / VICBBE body preset immediately to Jason.",
+        male_preset_values,
+        male_preset_get,
+        male_preset_set,
+    );
+
+    fn jiggle_values() -> Vec<String> {
+        JIGGLE_STEP_LABELS.iter().map(|&s| String::from(s)).collect()
+    }
+    fn jiggle_get() -> usize {
+        JIGGLE_IDX.load(Ordering::Acquire).min(JIGGLE_STEPS_X100.len() - 1)
+    }
+    fn jiggle_set(idx: usize) {
+        let idx = idx.min(JIGGLE_STEPS_X100.len() - 1);
+        JIGGLE_IDX.store(idx, Ordering::Release);
+        push_action(PauseModAction::SetMasterJiggleX100(JIGGLE_STEPS_X100[idx]));
+    }
+    switches::register_choice(
+        "Body Studio",
+        "body.jiggle_master",
+        "Jiggle Physics (All Parts)",
+        "Adjust jiggle physics (0%-250%) mirrored across Breasts, Butt/Glutes, Thighs, Belly & Genitals.",
+        jiggle_values,
+        jiggle_get,
+        jiggle_set,
+    );
+
+    fn jiggle_mirror_get() -> bool {
+        JIGGLE_MIRROR_ALL.load(Ordering::Acquire)
+    }
+    fn jiggle_mirror_set(on: bool) {
+        JIGGLE_MIRROR_ALL.store(on, Ordering::Release);
+        push_action(PauseModAction::SetJiggleMirrorAll(on));
+    }
+    switches::register(
+        "Body Studio",
+        "body.jiggle_mirror_all",
+        "Mirror Jiggle to All Body Parts",
+        "When On, Master Jiggle mirrors to Breasts, Butt/Glutes, Thighs, Belly, and Male Genitals.",
+        jiggle_mirror_get,
+        jiggle_mirror_set,
     );
 
     fn normal_values() -> Vec<String> {
@@ -241,6 +364,7 @@ fn register_all_tabs() {
     }
     fn keep_naked_set(on: bool) {
         KEEP_NAKED_ON.store(on, Ordering::Release);
+        crate::wardrobe_naked::set_keep_naked_on_exit(on);
         push_action(PauseModAction::SetKeepNaked(on));
     }
     switches::register(
@@ -397,4 +521,30 @@ pub(crate) fn lookup_text(hash: u32) -> Option<*const c_char> {
 pub fn install(base: usize) -> bool {
     register_all_tabs();
     pause_entries::install(base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_mod_settings_strictly_isolates_female_and_male_presets() {
+        sync_body_studio_state(
+            vec![String::from("Vanilla Stock"), String::from("CBBE Curvy Hourglass")],
+            1,
+            vec![String::from("Vanilla Stock"), String::from("HIMBO Muscular")],
+            0,
+            2,
+            true,
+            true,
+            true,
+            175,
+        );
+        assert_eq!(FEMALE_PRESET_NAMES.lock().as_slice(), &["Vanilla Stock", "CBBE Curvy Hourglass"]);
+        assert_eq!(MALE_PRESET_NAMES.lock().as_slice(), &["Vanilla Stock", "HIMBO Muscular"]);
+        assert_eq!(FEMALE_PRESET_IDX.load(Ordering::Acquire), 1);
+        assert_eq!(MALE_PRESET_IDX.load(Ordering::Acquire), 0);
+        assert_eq!(JIGGLE_IDX.load(Ordering::Acquire), 7); // 175%
+        assert!(JIGGLE_MIRROR_ALL.load(Ordering::Acquire));
+    }
 }

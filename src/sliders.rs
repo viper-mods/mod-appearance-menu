@@ -1277,9 +1277,15 @@ pub struct CharacterSliders {
     /// Independent Head Size Scale (`0.25..=3.00`, `1.00` = Vanilla untouched).
     /// Scales `SKEL_Head` + all face/eye/hair descendants cleanly after `vi_body`.
     pub head_scale: f32,
-    /// Breast Jiggle Physics multiplier (`0.00..=2.50`, `1.00` = Vanilla untouched).
-    /// Scales live `SEC_L/R_Full_Breast` & `SEC_L/R_Mid_Breast` displacements relative to bind pose.
+    /// Master / Breasts Jiggle Physics multiplier (`0.00..=2.50`, `1.00` = Vanilla untouched).
+    /// When `jiggle_mirror_all == true` (default), mirrors seamlessly to ALL 5 jiggle zones
+    /// (Breasts, Butt/Glutes, Thighs, Belly/Stomach, Male Genitals)!
     pub breast_jiggle: f32,
+    /// When `true` (default), mirrors `breast_jiggle` cleanly to ALL jiggle-capable body parts
+    /// (Breasts, Butt/Glutes, Thighs, Belly, Genitals). When `false`, each zone uses its own multiplier.
+    pub jiggle_mirror_all: bool,
+    /// Per-zone jiggle multipliers `[Breasts, Butt, Thighs, Belly, Genitals]` (`0.00..=2.50`).
+    pub jiggle_zones: [f32; crate::height::NUM_JIGGLE_ZONES],
     /// Bone-based Face Sculptor sliders (`10` anatomical channels, `-1.00..=+1.00`, `0.00` = Vanilla).
     pub face: crate::face_sculpt::CharacterFace,
 }
@@ -1293,6 +1299,8 @@ impl Default for CharacterSliders {
             height: crate::height::VANILLA_SCALE,
             head_scale: crate::height::VANILLA_SCALE,
             breast_jiggle: crate::height::VANILLA_SCALE,
+            jiggle_mirror_all: true,
+            jiggle_zones: [crate::height::VANILLA_SCALE; crate::height::NUM_JIGGLE_ZONES],
             face: crate::face_sculpt::CharacterFace::default(),
         }
     }
@@ -1349,15 +1357,68 @@ impl CharacterSliders {
     }
 
     pub fn set_breast_jiggle(&mut self, value: f32) {
-        self.breast_jiggle = crate::height::clamp_jiggle(value);
+        let c = crate::height::clamp_jiggle(value);
+        self.breast_jiggle = c;
+        self.jiggle_zones[0] = c;
+        if self.jiggle_mirror_all {
+            self.jiggle_zones = [c; crate::height::NUM_JIGGLE_ZONES];
+        }
     }
 
     pub fn reset_breast_jiggle(&mut self) {
         self.breast_jiggle = crate::height::VANILLA_SCALE;
+        self.jiggle_zones = [crate::height::VANILLA_SCALE; crate::height::NUM_JIGGLE_ZONES];
+    }
+
+    pub fn jiggle_zone(&self, zone: crate::height::JiggleZone) -> f32 {
+        if self.jiggle_mirror_all {
+            self.breast_jiggle()
+        } else if zone == crate::height::JiggleZone::Breasts {
+            self.breast_jiggle()
+        } else {
+            crate::height::clamp_jiggle(self.jiggle_zones[zone.index()])
+        }
+    }
+
+    pub fn set_jiggle_zone(&mut self, zone: crate::height::JiggleZone, value: f32) {
+        let c = crate::height::clamp_jiggle(value);
+        if zone == crate::height::JiggleZone::Breasts {
+            self.set_breast_jiggle(c);
+        } else {
+            self.jiggle_mirror_all = false;
+            self.jiggle_zones[0] = self.breast_jiggle();
+            self.jiggle_zones[zone.index()] = c;
+        }
+    }
+
+    pub fn set_jiggle_mirror_all(&mut self, mirror: bool) {
+        self.jiggle_mirror_all = mirror;
+        if mirror {
+            let m = self.breast_jiggle();
+            self.jiggle_zones = [m; crate::height::NUM_JIGGLE_ZONES];
+        } else {
+            self.jiggle_zones[0] = self.breast_jiggle();
+        }
+    }
+
+    pub fn effective_jiggle_zones(&self) -> [f32; crate::height::NUM_JIGGLE_ZONES] {
+        if self.jiggle_mirror_all {
+            [self.breast_jiggle(); crate::height::NUM_JIGGLE_ZONES]
+        } else {
+            [
+                self.breast_jiggle(),
+                crate::height::clamp_jiggle(self.jiggle_zones[1]),
+                crate::height::clamp_jiggle(self.jiggle_zones[2]),
+                crate::height::clamp_jiggle(self.jiggle_zones[3]),
+                crate::height::clamp_jiggle(self.jiggle_zones[4]),
+            ]
+        }
     }
 
     pub fn has_custom_breast_jiggle(&self) -> bool {
-        !crate::height::is_vanilla_jiggle(self.breast_jiggle)
+        self.effective_jiggle_zones()
+            .iter()
+            .any(|&v| !crate::height::is_vanilla_jiggle(v))
     }
 
     pub fn has_any_scale_override(&self) -> bool {
@@ -1749,6 +1810,21 @@ impl SliderStore {
                         if let Some(bj) = crate::height::parse_jiggle_value(v) {
                             stored_jiggle[slot] = Some(bj);
                         }
+                    } else if k == "jiggle_mirror_all" {
+                        if let Some(b) = parse_bool(v) {
+                            self.leads[slot].jiggle_mirror_all = b;
+                        }
+                    } else if let Some(zone) = crate::height::JiggleZone::ALL
+                        .iter()
+                        .copied()
+                        .find(|z| z.key() == k)
+                    {
+                        if let Some(val) = crate::height::parse_jiggle_value(v) {
+                            self.leads[slot].jiggle_zones[zone.index()] = val;
+                            if zone == crate::height::JiggleZone::Breasts {
+                                stored_jiggle[slot] = Some(val);
+                            }
+                        }
                     } else if let Some(fi) = crate::face_sculpt::channel_index(k) {
                         if let Ok(val) = v.parse::<f32>() {
                             if val.is_finite() {
@@ -2041,8 +2117,17 @@ impl SliderStore {
             if lead.has_custom_head_scale() {
                 out.push_str(&format!("head_scale={:.2}\n", lead.head_scale()));
             }
-            if lead.has_custom_breast_jiggle() {
+            if !crate::height::is_vanilla_jiggle(lead.breast_jiggle()) {
                 out.push_str(&format!("breast_jiggle={:.2}\n", lead.breast_jiggle()));
+            }
+            if !lead.jiggle_mirror_all {
+                out.push_str("jiggle_mirror_all=false\n");
+                for zone in &crate::height::JiggleZone::ALL[1..] {
+                    let zv = crate::height::clamp_jiggle(lead.jiggle_zones[zone.index()]);
+                    if !crate::height::is_vanilla_jiggle(zv) {
+                        out.push_str(&format!("{}={:.2}\n", zone.key(), zv));
+                    }
+                }
             }
             for (i, ch) in crate::face_sculpt::CHANNELS.iter().enumerate() {
                 let fv = lead.face.get(i);
@@ -2069,6 +2154,7 @@ impl SliderStore {
         for slot in 0..2 {
             let lead = &self.leads[slot];
             crate::face_sculpt::publish_slot(slot, &lead.face);
+            crate::height::set_slot_jiggle_zones(slot, lead.effective_jiggle_zones());
             let active = !lead.is_empty();
             for (i, ch) in CHANNELS.iter().enumerate() {
                 let v = lead.get(ch.id);
@@ -2841,5 +2927,41 @@ mod tests {
         assert!(reparsed.uncapped);
         assert_eq!(reparsed.normal_tier, NormalTier::Athletic);
         assert_eq!(reparsed.morphs.len(), 2);
+    }
+
+    #[test]
+    fn jiggle_mirror_all_and_per_part_persistence_roundtrip() {
+        let mut store = SliderStore::new(
+            None, None, None, None, None, None, None, None, None,
+            [None, None], [None, None], [None, None],
+        );
+        // Default: mirror_all is ON, so setting master jiggle to 1.75 mirrors across all 5 zones!
+        assert!(store.leads[1].jiggle_mirror_all);
+        store.leads[1].set_breast_jiggle(1.75);
+        assert_eq!(store.leads[1].effective_jiggle_zones(), [1.75; 5]);
+
+        // Turning mirror OFF and setting Butt=2.25, Thighs=1.50 persists and reloads cleanly!
+        store.leads[1].set_jiggle_zone(crate::height::JiggleZone::Butt, 2.25);
+        store.leads[1].set_jiggle_zone(crate::height::JiggleZone::Thighs, 1.50);
+        assert!(!store.leads[1].jiggle_mirror_all);
+        let eff = store.leads[1].effective_jiggle_zones();
+        assert!((eff[0] - 1.75).abs() < 0.01);
+        assert!((eff[1] - 2.25).abs() < 0.01);
+        assert!((eff[2] - 1.50).abs() < 0.01);
+        assert!((eff[3] - 1.75).abs() < 0.01);
+
+        let text = store.format_text();
+        assert!(text.contains("jiggle_mirror_all=false"));
+        assert!(text.contains("jiggle_butt=2.25"));
+        assert!(text.contains("jiggle_thighs=1.50"));
+
+        let mut loaded = SliderStore::new(
+            None, None, None, None, None, None, None, None, None,
+            [None, None], [None, None], [None, None],
+        );
+        loaded.load_text(&text);
+        assert!(!loaded.leads[1].jiggle_mirror_all);
+        assert!((loaded.leads[1].jiggle_zone(crate::height::JiggleZone::Butt) - 2.25).abs() < 0.01);
+        assert!((loaded.leads[1].jiggle_zone(crate::height::JiggleZone::Thighs) - 1.50).abs() < 0.01);
     }
 }

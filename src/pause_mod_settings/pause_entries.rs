@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use viper_rt::sys::Mutex;
+use crate::upstream_rva::SyncMutex as Mutex;
 
 use super::{native_screen, switches};
 

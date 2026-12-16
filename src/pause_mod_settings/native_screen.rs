@@ -17,7 +17,7 @@ use core::ffi::{c_char, c_void};
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use viper_rt::sys::Mutex;
+use crate::upstream_rva::SyncMutex as Mutex;
 
 use super::switches;
 
