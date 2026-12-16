@@ -1,5 +1,177 @@
 # Changelog
 
+## v0.1.22-beta.37
+
+- **1:1 GPL-3.0 Port of `fxceless/VICBBE` Safehouse Wardrobe `Body Studio` (`wardrobe_native.rs`, `lib.rs`)**:
+  - Replaced all `+`/`-` button pairs with 1:1 single-row horizontal Left/Right sliders (`[====----] +50%`) using `VICBBE`'s exact ping-pong hash banks (`TXT_BS_ROW_A` <-> `TXT_BS_ROW_B`), live `RVA_UI_EVENT` (`0x056B_6B10`) `shop_item` capture, and `RVA_UI_REFRESH_FIELD` (`0x044D_1200`) live 60 FPS Scaleform redraw.
+  - Supports D-Pad Left/Right, Left Stick, and Keyboard Left/Right/A/D with 320 ms hold / 75 ms repeat; Preset Cycle (L/R), Save New Preset, Save Preset, Skin Normals (L/R), Uncapped Range (L/R), and Reset All Sliders to Stock.
+- **1:1 GPL-3.0 Port of `fxceless/bbc-mods` Start / Pause Menu -> `Mod Settings` (`pause_mod_settings/`)**:
+  - Clones Rockstar's stock `Settings` button directly below `Settings` in GTA VI's Pause Menu sidebar and opens Rockstar's own native Settings screen (`WIDGET_SLIDER_INT` + `WIDGET_TOGGLE_BOOL`).
+  - Houses **Character Swap (`Lucia plays as: Lucia / Mandy / Vicki`)** in the Start/Pause Menu where it belongs (and removes all Character Swap rows from the Wardrobe `Mandy and Vicki` tab, leaving ONLY the 33 outfits/pieces!).
+  - Also exposes **Body Studio** (CBBE/HIMBO Preset, Skin Normal / Abs Tier, Uncapped Range, Keep Naked on Wardrobe Exit) and **OBody: NPC Switcher** (Enable, Max Stare Range 6–20 m, Hold Targeted NPC Still, World Auto-Distribution, Keyboard/Controller hotkeys, Clear Saved NPC Models). Auto-yields cleanly if `bbc_mods.dll` is loaded.
+- **1:1 GPL-3.0 Port of `fxceless/VICBBE v1.2.0` Native Floating `VI OBody` (`obody_gdl.rs`, `wardrobe_native.rs`, `lib.rs`)**:
+  - Opens Rockstar's REAL translucent floating side blade (`generic_dynamic_list`, `0x2848_F83F`) via `UiGenericDynamicListDataProvider` (`0xCE99_55A1`) + `rage::fwuiDynamicList` on `O` or `LB + D-Pad Down` (no longer opens `viper::ui::Menu`).
+  - Full `EV_ITEM_FOCUSED` live 60 FPS preview, `aiTaskTree::UpdateTask` (`0x0044_BE70`) Hold Targeted NPC Still, Keyboard/Mouse/Xbox/DualSense, Undress/Redress Target NPC, Random Installed CBBE Preset, Save Preset For This NPC Model (`obody.json`), Switch Target, and Vanilla Stock (Reset). Auto-yields cleanly if `vi_body.dll` is loaded.
+
+## v0.1.22-beta.36
+
+- **Automatic BBC/VICBBE Preset & `obody.json` Migration (`obody.rs`, `sliders.rs`, `lib.rs`)**:
+  - Automatically scans `<exe_dir>\mods\body_studio\presets\`, `<parent(exe_dir)>\mods\body_studio\presets\` (handling VIper `.viper-rt-*` patched subfolders), AND sibling runtime folders (e.g. `vodka-BBC\mods\body_studio\presets\` when running `vodka-hotcofvie`!) on startup.
+  - Non-destructively copies every `.json` / `.xml` BBC/VICBBE preset not yet present in `mods\viper_appearance_menu\cbbe_presets\` (never overwriting existing user edits!) and makes them immediately available across Safehouse Wardrobe `Body Studio`, `OBody Live`, and Legacy Menu.
+  - Also non-destructively imports any saved `npc_model_assignments` from BBC's `mods\body_studio\obody.json` and accepts any valid `schema_version` / `"morphs"` VICBBE JSON preset.
+
+## v0.1.22-beta.35
+
+- **Fixed Missing Safehouse Wardrobe Tabs (`wardrobe_native.rs`, `lib.rs`)**:
+  - **Root cause**: In `beta.33`, shrinking `collect_item_refs` to 8 arbitrary refs from `Tops` without prioritizing currently worn items caused GTA VI's `SHOP_MENU` ownership filter to find 0 owned `ItemRef`s on synthetic leaves and hide ALL injected tabs (`Body Studio`, `Mandy and Vicki`, `Outfits -> Naked`, and `Appearance Menu`)!
+  - **Fix**: Ported `VICBBE::build_pool_and_leaf_meta`'s worn-item prioritization (`wardrobe_native::set_worn_hashes(&worn_vec)`) + distributed per-tab fallback budget (`MAX_POOL = 32`, `PER_TAB_BUDGET = 8`), guaranteeing every synthetic leaf carries owned `ItemRef`s so all tabs appear reliably while staying well under `SHOP_MENU`'s pool ceiling.
+- **Restored Live GPU Strand Hair Physics on Scaled Characters (`height.rs`, `lib.rs`)**:
+  - **Root cause**: `smhGroomInstance::BuildSimDispatch` (`0x051F_C540`) previously cleared `out_dispatch[+0xE8] & !0x02`, which disabled GPU `smh_sim` strand simulation and made Lucia's hair completely stiff.
+  - **Fix**: Now leaves `out_dispatch[+0xE8]` / `[+0xEA]` untouched by default so live GPU strand physics flows naturally, while still clearing `groom[+0xAB] = 0` (the unscaled 1.0x vanilla-height body collision capsules!). Added an explicit **Scaled Hair Mode** (`Live Physics` / `Rigid LBS`) toggle under **Body editor -> Height scale**.
+
+## v0.1.22-beta.34
+
+- **1:1 VI CBBE v1.2.0 `VI OBody` Parity (`obody.rs`, `lib.rs`, `viper_appearance_menu.ui.html`)**:
+  - **Camera-Stare NPC Targeting (`Max Stare Range 6–20 m`, default `12 m`) + Self-Targeting**: Uses `g.gameplay_camera()` 5-point pelvis-to-head gaze-cone scoring (`score_gaze_segment`) with all 16 verified Vice City NPC display names (`Pricilla Pace`, `MonaLi$a`, `Lexi Campbell`, `Zaria`, etc.), closest-NPC fallback, and self-target fallback (`Lucia (You)` / `Jason (You)`).
+  - **Default Hotkeys**: **`O`** on keyboard + **`LB + D-Pad Down`** on controller (rebindable both in-game and in VIper Launcher UI).
+  - **Direct Floating Preset & Action List (`OBODY_LIVE`)**: Gender-matched CBBE/HIMBO/VICBBE presets right at the top (scrolling previews live in 3D, Select commits & closes cleanly, Back/Cancel reverts to exact pre-preview body), plus **Undress / Redress Target**, **Edit Live Body Sliders**, **Random Installed CBBE Preset**, **Save Preset For This NPC Model** (persisted in VICBBE-compatible `mods/body_studio/obody.json` and auto-reapplied to all instances of that NPC model!), **Switch Target**, and **Vanilla Stock (Reset)**.
+  - **Hold Targeted NPC Still**: Freezes the targeted NPC (`ped.stand_still(None)`) while `OBODY_LIVE` is open and cleanly releases them on close or target switch.
+  - **In-Game `OBody: NPC Switcher` Settings Page (`OBODY_SETTINGS`)**: Exposes `Open OBody Live Now`, `Undress / Redress Stared NPC`, `Max Stare Range (6–20 m)`, `Hold Targeted NPC Still`, `Controller Hold/Tap`, `World Auto-Distribution`, and `Clear Saved NPC Models` directly in-game and in `viper_appearance_menu.ui.html`.
+
+## v0.1.22-beta.33
+
+- **P0 Crash Fix (`0x80000003` at `+0x690555 <- +0x51a437c <- +0x3de2346` SHOP_MENU catalog pool overflow) (`wardrobe_native.rs`, `lib.rs`)**:
+  - **Root cause**: In `beta.32`, `Body Studio` injected `86` direct leaf children (exceeding GTA VI's 64-row top-level tab ceiling), every synthetic leaf carried `48` borrowed `ItemRef`s (`971 * 48 = 46,608` items, matching crash register `rbx = 0xb530 = 46,384`!), AND Jason (`0x584369CB`) and Lucia (`0xD1F7F979`) shared a single `WARDROBE_NODE_PTR` slot so querying both catalogs within 2 ms re-allocated and re-spliced `kids` mid-frame!
+  - **Fix**:
+    1. Split Lucia (`0xD1F7F979`) and Jason (`0x584369CB`) into independent per-catalog injection slots (`CAT_SLOT_INJECTED[2]`, mirroring `vi_body::TreeState`) so each catalog is injected **once** and never mutated mid-frame.
+    2. Reduced borrowed `ItemRef` pool from `48` to `8` per leaf (6× smaller catalog enumeration footprint).
+    3. Capped top-level flat `Body Studio` / `Mandy and Vicki` tabs to `<= 48` direct leaf rows (`MAX_FLAT_TAB_LEAVES = 48`), staying safely under GTA VI's 64-row `SHOP_MENU` tab limit.
+- **Additional `secmo_cloth_weight` Guard (`height.rs`)**:
+  - Added `col_cnt > 0` check before zeroing `[secmo + 0x18C]` so cloth weight override only engages after Lucia/Jason's cloth colliders are initialized.
+
+## v0.1.22-beta.32
+
+- **Zero-Crash Scaled-Shirt / Cloth LBS Blend Fix (`height.rs`)**:
+  - Upgraded the owning-thread `fwAnimDirector::UpdateMotionTree` (`0x04EE_CDC0`) hook to temporarily zero ONLY `[secmo + 0x18C]` (cloth simulation blend weight -> `0.0` pure scaled LBS skinning) across `orig(...)` on scaled protagonists and immediately restore `orig_18c` afterward — without touching `[secmo + 0x1F0]` enable bits or `[secmo + 0x184/+0x188]` LOD teardown thresholds (0% chance of the `0x2b988a1 -> 0x4f01d33` teardown crash!). Fixes flaring/folded 1.0x t-shirt sleeves & chest cloth on scaled characters.
+- **100% BBC Feature Parity Audit Wins (`wardrobe_native.rs`, `lib.rs`)**:
+  - Added live gender-filtered `Slider +` / `Slider -` rows, **Save Current Body as Custom Preset**, and **Reset Body Sliders to Stock** directly inside the top-level Safehouse Wardrobe **`Body Studio`** tab alongside Presets and Skin Normal Tiers.
+  - Added clean pre-preview revert (`obody_preview_base` on `Event::Left`) when backing out of **OBody Live -> Apply Body Preset** without committing.
+- **Eliminated Wardrobe Log Spam (`wardrobe_native.rs`)**:
+  - Deduplicated `wardrobe_native: injected Wardrobe tabs` and `wardrobe_native: synced ...` log lines by state signature (plus removed the `beta.29` `NODE_TOPS` early `break` that prevented finding `TXT_TAB_AM`), keeping `viper_appearance_menu.log` tiny and clean (< 50 KB instead of 1.6 MB).
+
+## v0.1.22-beta.31
+
+- **OBody Live Nearest-NPC Native GTA VI UI Popup (`lib.rs`)**:
+  - Opens a native GTA VI floating menu targeting the closest nearby NPC (`<= 8 m`, auto-yielding whenever `vi_body.dll` is loaded) with **Undress / Redress Target NPC**, **Apply Body Preset** (gender-matched built-in CBBE/HIMBO + user VICBBE `.json`/`.xml` presets with live hover preview), **Edit Live Body Sliders** (real-time per-NPC slider editing with persistent morph re-apply), **Save NPC Body as VICBBE Preset**, **Reset Target NPC to Stock**, and **Retarget Closest NPC**.
+- **Mappable Keyboard Keybinds & Controller Button Combo (`lib.rs`, `viper_appearance_menu.ui.html`)**:
+  - Added rebindable `obody_live` and `obody_undress` keyboard actions in `viper_appearance_menu.toml` + VIper Launcher UI (`viper_appearance_menu.ui.html`).
+  - Added configurable controller button combo (`obody_pad_hold`, default `LB`, + `obody_pad_press`, default `DPAD_DOWN`) supporting Xbox and PlayStation DualSense controllers via `viper::pad::read_game_pad`, configurable in `viper_appearance_menu.ui.html`.
+- **Undress / Redress Closest NPC (`lib.rs`)**:
+  - Strips non-body clothing off the targeted/closest NPC while saving their exact original outfit so Redress restores it cleanly; accessible via `obody_undress` hotkey, inside the OBody Live popup, and under **Body editor -> Body sliders**.
+
+## v0.1.22-beta.30
+
+- **Exact Top-Level Safehouse Wardrobe Tabs & `Outfits -> Naked` (`wardrobe_native.rs`, `lib.rs`)**:
+  - Promoted **`Body Studio`** (`0xA99E_3001`, flat 1-level tab) to a top-level Safehouse Wardrobe tab in BOTH Lucia/Mandy/Vicki's (`0xD1F7_F979`) and Jason's (`0x5843_69CB`) Wardrobes (auto-yielding only when `vi_body.dll` is installed).
+  - Promoted **`Mandy and Vicki`** (`0xA99E_3002`, flat 1-level tab with Lucia/Mandy/Vicki Character Swap + all 33 mix-and-match outfits & pieces) to a top-level Safehouse Wardrobe tab in Lucia/Mandy/Vicki's Wardrobe (auto-yielding only when `bbc_mods.dll` is installed).
+  - Injected native **`Naked`** (`0xA99E_3003`) directly inside GTA VI's built-in **`Outfits`** (`0x0EBA_FD9B`) tab on both Lucia/Mandy/Vicki and Jason, with post-exit keep-naked guard (auto-yielding only when `vi_body.dll` is installed).
+- **Outer-Skin Face Sculptor Fix (`face_sculpt.rs`, `height.rs`)**:
+  - Root-caused why Face Sculptor previously moved eyeballs/teeth/tongue without deforming the outer head skin mesh (`head_000`): GTA VI's `FaceEngine` gates all `FacialTranslation` (`0x364D_3BDB`) outer-skin DOFs behind two `GenericControl` (`0x2DEE_FADD`) enable weights (`0xFA01_9324` and `0x37FA_9CFD`), which default to `0.0` during idle/free-roam/Wardrobe!
+  - `hook_cr_expr_process_all` (`0x0011_B580`) now activates both `FACE_ENABLE_CONTROLS = 1.0` whenever Face Sculptor is active and boosts `FacialTranslation` deltas (`0.42..0.70`) so outer cheeks, nose, jaw, chin, brow, and lips visibly sculpt in real time while preserving eye blinks and expressions.
+
+## v0.1.22-beta.29
+
+- **Native `Mandy & Vicki` 33 Mix-and-Match Outfits & Pieces (`mandy_vicki.rs`, `wardrobe_native.rs`, `lib.rs`)**:
+  - Added all 33 curated Mandy & Vicki mix-and-match outfits & pieces directly into Lucia/Mandy/Vicki's Safehouse Wardrobe (with live 3D hover preview, post-exit commit verification, and automatic yield when external `bbc_mods.dll` is present). Never touches body, head, hair, skin, nails, brows, lashes, or nipples.
+- **OBody Live NPC Preset Switcher & Optional Female World NPC Auto-Distribution (`sliders.rs`, `lib.rs`)**:
+  - Added **OBody: Apply Active Preset to Closest NPC** (live 60 FPS morphs onto any nearby NPC within 8 m) and **OBody: World NPC Auto-Distribution** toggle (OFF by default, persisted in `body_sliders.txt`, auto-yielding whenever `vi_body.dll` is installed) under **Body editor -> Body sliders**.
+- **Read-Only Scaled-Cloth Collider Probe (`height.rs`)**:
+  - Added a 100% read-only, zero-mutation post-hook probe (`SecMoProbe`) on `fwAnimDirector::UpdateSecondaryMotion` (`0x04EE_CDC0`) that logs `[secmo + 0xC4]` (`m_ColliderCount`) and the first 8 floats of `[secmo + 0xC8]` once on scaled Lucia/Jason so we can safely scale cloth colliders in `beta.30` with zero crash risk.
+
+## v0.1.22-beta.28
+
+- **Standalone Safehouse Wardrobe `Body Studio` (Both Lucia `0xD1F7_F979` & Jason `0x5843_69CB`)**:
+  - Extended `wardrobe_native.rs` to inject cleanly into BOTH Lucia/Mandy/Vicki's (`0xD1F7_F979`) AND Jason's (`0x5843_69CB`) Safehouse Wardrobes.
+  - Added a built-in **12-preset starter pack (7 female + 5 male)** with strict male/female preset & slider isolation, live 3D hover preview inside Safehouse Wardrobe, **Skin Normal / Abs Tier** selection (`Auto / Smooth / Athletic / Six-Pack Abs / Heavy`), and **Save Current Sliders as Custom VICBBE `.json` Preset** (`mods/viper_appearance_menu/cbbe_presets/`).
+  - Auto-yields cleanly whenever external `vi_body.dll` is installed (zero duplicate tabs or hook clashes).
+- **Standalone Naked (Keep on Wardrobe Exit) & Character Swap (`Lucia / Mandy / Vicki`)**:
+  - Added **Naked (Keep on Wardrobe Exit)** directly in Safehouse Wardrobe with post-exit commit verification so GTA VI does not force blue jeans + tank top back on Wardrobe exit (preserving saved body/genital hair).
+  - Added native **Character Swap (Lucia / Mandy / Vicki)** inside Safehouse Wardrobe when external `bbc_mods.dll` is not installed (auto-yielding when `bbc_mods.dll` is present).
+
+## v0.1.22-beta.27
+
+- **Hot CofVIe Integration (`sliders.rs`, `height.rs`, `lib.rs`)**:
+  - Fixed CBBE false-positive yield when running alongside Hot CofVIe / VISE: `sliders.rs` now detects external CBBE/`vi_body.dll` specifically via `ApplyBodyshape` / `LookupFlex31266` instead of `crSkeleton::PoseAndUpdateFused` (`0x04DA_5740`), so native `GC*` body sliders work seamlessly alongside Hot CofVIe out-of-the-box while still yielding cleanly to `vi_body.dll`.
+  - Added zero-cost `file_stamp` polling of `plugins\hotcofvie\hotcofvie.log` (`hotcoffee: <Scene> started`, `hotcoffee: swapped to <Scene>`, `hotcoffee: ended`) feeding directly into Animation-Name-Locked Auto-Align (`Blowjob*`, `EdgeBlowjob*`, `CarOral`, `SixtyNine*`, `Cunnilingus*` -> Oral; `CarHand` -> Hand; `Cowgirl*`, `Missionary*`, `Doggy*`, `Spooning*`, `Lotus*`, `Edge*`, `BentOver*`, `CarLap*` -> Pelvis).
+- **Dual-Layer Skin-Weighted Face Sculptor (`face_sculpt.rs`, `height.rs`)**:
+  - Upgraded Face Sculptor with a safely chained pre-hook on `crExpressions::ProcessAll` (`0x0011_B580`, `FaceExpr`) that **additively** biases 18 verified `FaceEngine` `FacialTranslation` (`0x364D_3BDB`) GPU `MorphShape` & skin-weighted facial joint DOFs inside `crFrame` (Cheekbones, Eye Size, Brow Height & Arch, Lip Fullness, Mouth Width) on top of our 28 structural facial bones — preserving live blinking, eye gaze, lip-sync dialogue, and intimacy expressions naturally!
+
+## v0.1.22-beta.26
+
+- **Fixed P0 Free-Roam Crash on Load (`0x4f01d33` <- `0x518b66b` <- `0x2b988a1`)**:
+  - Root cause: `CAnimDirectorComponentSecMo::SyncNodeFlags` (`0x02BA_5D80`) and `InitNodeFlags` (`0x02BA_64C0`) mutated `CAnimDirectorComponentSecMo` (`+0x1F0`, `+0x184/+0x188/+0x18C`) in-place during free-roam cloth updates while `fwAnimDirector::UpdateSecondaryMotion` and worker-thread cloth rebuilds (`0x2b988a1`) were actively running concurrently, causing `crmtNodeCloth` to dereference uninitialized cloth sim memory (`0xc0000005` at `0x4f01d33`).
+  - Removed `SecMoSync` and `SecMoInit` hooks completely while retaining `smhGroomInstance::BuildSimDispatch` (`SmhSim`, pure thread-local GPU dispatch flags fixing scaled long hair), `SmhBBox`, standalone VICBBE presets + Skin Normal Tiers (`beta.24`), and Animation-Name-Locked Auto-Align (`beta.25`).
+
+## v0.1.22-beta.25
+
+- **Animation-Name-Locked Auto-Align (`height.rs`, `lib.rs`)**:
+  - Reads the live active intimacy stage name & explicit `oral_role` directly from `bbc-mods.log` (zero-cost `file_stamp` polling — 0 bytes read unless the stage changes!).
+  - Whenever the active stage name or `oral_role` clearly specifies the contact target (e.g., `Oral` / `Facesitting` / `Cunnilingus` / `69` / `Blowjob` -> **Oral**; `Cowgirl` / `Missionary` / `Doggy` / `Penetration` / `Riding` / `Spooning` -> **Pelvis**; `Handjob` / `Fingering` / `Clit Rub` -> **Hand**), `Auto` **strictly locks** to that animation-declared target (non-overridable by bone-distance heuristics!). Falls back cleanly to bone-distance geometry only on generic/unknown stage names (e.g., `Bed Edge Foreplay`).
+  - Diagnostic HUD now explicitly displays `Source: ANIM LOCK ("<stage>")` vs `Source: GEOMETRY` vs `Source: MANUAL MODE LOCK`.
+
+## v0.1.22-beta.24
+
+- **Fixed Scaled Hair & Cloth Resting on Invisible Vanilla Back & Shoulders (`height.rs`)**:
+  - Root cause: GTA VI's strand-hair GPU solver (`smhGroomInstance::BuildSimDispatch` at `0x1451FC540` + `groom[+0xAB]` body OBB/capsule colliders) and dynamic cloth / secondary-motion system (`CAnimDirectorComponentSecMo::SyncNodeFlags` at `0x142BA5D80` and `InitNodeFlags` at `0x142BA64C0`) collide against unscaled/unshifted 1.0x vanilla shoulder & back capsules even after our skeleton is scaled and foot-grounded.
+  - Added three safely chained (`detour_or_chain_rva`, 100% `bbc-mods` coexistent) hooks that route strand hair (`smh_pose` LBS skinning) and dynamic cloth (`crmtNodeCloth` native skinned LOD) directly onto our scaled, grounded `crSkeleton::obj[]` whenever a protagonist is scaled or shifted away from vanilla `1.00x`, and cleanly restore full stock GPU hair & cloth physics (with a one-shot sim reset) when returning to `1.00x`.
+- **Standalone VICBBE Preset Loader + Native Skin Normal-Tier Support (`sliders.rs`, `lib.rs`)**:
+  - Added zero-dependency `#![no_std]` parsers for **VICBBE `.json`** and **BodySlide `.xml`** presets, automatically discovering user presets from `mods/viper_appearance_menu/cbbe_presets/` (and read-only `mods/body_studio/presets/`) alongside built-in starter presets — zero BBC Mod Manager / `vi_body.dll` dependency required, while remaining 100% coexistent when `vi_body.dll` is present.
+  - Wired **Native Skin Normal / Abs Tier** (`Auto / Smooth / Athletic / Six-Pack Abs / Heavy`) via a safely chained hook on `RVA_LOOKUP_FLEX31266` (`0x03E4_95E0`) supporting **Lucia, Jason, Mandy, and Vicky** (preserving Mandy & Vicky's exact diffuse & areolas 100% and retaining full Lucia/Mandy/Viki character switching & wardrobes).
+
+## v0.1.22-beta.23
+
+- **Fixed Free-Roam Auto-Align False Activation**: Added a RAGE physics & locomotion paired-scene gate (`is_paired_scene`) so auto-alignment stays 100% dormant when walking or standing shoulder-to-shoulder near a partner in free roam (`speed > 0.12 m/s` or colliding standing capsules at `root_dist >= 0.58 m`), eliminating Lucia lifting off the ground in steps after intimacy ends while engaging reliably on frame 1 in all synced intimacy scenes.
+- **Improved `Auto` Contact Target Classification**: Added anatomical priority scoring so hands resting on hips/waist during penetration scenes (e.g., Bed Edge Penetration, Femdom Cowgirl Kiss) no longer steal targeting from `Pelvis <-> Pelvis`, while `Oral` (`Mouth <-> Pelvis`) and genuine `Hand <-> Pelvis` foreplay stages switch cleanly. Also corrected the world-to-local divisor in `apply_skel_postpass` to include each protagonist's `natural_scale` (`0.942` on Lucia) for exact centimetre accuracy.
+- **Clearer Targeting & Diagnostic HUD**: Now unambiguously separates requested mode vs live active target (`Mode: Auto -> ACTIVE: ORAL / PELVIS / HAND / IDLE`), displays live scene gate status (`PAIRED` vs `FREE ROAM`), and shows live vanilla bone-pair distances (`Pel / Oral / Hand` in metres) alongside applied auto and manual offsets.
+
+## v0.1.22-beta.22
+
+- **Augmented Intimacy Auto-Alignment Reach + Live Targeting & Diagnostic HUD (`height.rs`, `lib.rs`)**:
+  - Raised per-axis auto-alignment cap from `±650 mm` (`±65 cm`) to **`±1200 mm` (`±120 cm`)** (combined cap `±1800 mm` X/Y, `±2200 mm` Z) and widened contact engagement thresholds (`Auto`: `0.78 m` enter / `0.92 m` hold; forced modes: `1.85 m` root distance) so wide-gap animations across `0.50x`–`2.00x` stay locked cleanly.
+  - Enabled auto-alignment & live telemetry even when the active character is at `1.00x` (catches partner-scaled scenes and powers standard-size gap diagnostics).
+  - Added toggleable **`Targeting & diagnostic HUD`** under **Body editor → Scene / intimacy alignment**: displays live contact target (`Pelvis <-> Pelvis`, `Oral`, `Hand`, `Idle`), partner root distance, raw bone gap `(dx, dy, dz)` in mm, applied auto-align offset vs `±1200 mm` limit (with `[CLAMPED!]` flag), and manual offset.
+- **Mirrored Phone OS → Clothes Wardrobe UI & Camera to Phone OS → Body editor (`lib.rs`)**:
+  - Entering **Body editor** (and all of its subpages: Body shape, Body sliders, Height scale, Head size scale, Face sculptor, Breast jiggle, Scene alignment, Body parts) from Phone OS now opens the wardrobe camera & wardrobe UI immediately (with automatic close-up head framing on Head size scale & Face sculptor), renders toggle rows (`ON`/`OFF`), and cleanly re-arms Phone OS mirroring on Back to Main without popping up the legacy menu.
+- **Fixed Launcher UI Alignment Keybind Mapping (`viper_appearance_menu.ui.html`)**:
+  - Restored full alignment keybind controls in the published Launcher UI and rejected punctuation keys that `viper`'s `Key::parse` does not support (like `Slash`, which previously saved `align_fwd = Slash` and silently fell back to `(unbound)` so only `align_back` worked!), with a clear message listing valid keys.
+
+## v0.1.22-beta.21
+
+- **Fixed Intimacy Auto-Alignment Permanently Disabled When `Reset scale during intimacy` (`yield_scale_in_intimacy`) Is ON While Custom Scale Is Still Active (`lib.rs`, `height.rs`)**:
+  - Diagnosed from `beta.20` diagnostic logs (`yield_in_intimacy=true` with `scale=0.82x` still active during `bbc-mods v0.7.28` intimacy, because saving hotkeys in the Launcher UI wrote the default `yield_scale_in_intimacy = true` into `viper_appearance_menu.toml`, and `bbc-mods` does not lock `+0x5C/+0x6C` to `0.0`).
+  - Changed the auto-alignment gate from `auto_align_intimacy && !yield_scale_in_intimacy` to `auto_align_intimacy && !height::slot_yielding_active(slot)` so auto-alignment works whenever the character is actually scaled (pausing automatically only if an external synced-scene mod actively yields scale to `1.00x`).
+  - Added throttled (5 s) standby diagnostic logging when a nearby partner (`<= 1.35 m`) does not trigger contact, and updated the `Scene / intimacy alignment` row detail to reflect live `slot_yielding_active(slot)` state.
+
+## v0.1.22-beta.20
+
+- **Fixed Intimacy Auto-Alignment Blocked in Safehouse by Background Wardrobe Catalog Preload (`height.rs`, `lib.rs`)**:
+  - Diagnosed from live logs (`viper_appearance_menu.log` + `bbc-mods.log`): ~5.7 seconds after loading into the safehouse, GTA VI pre-queries `GET_CATALOG_SUBCATEGORIES(CAT_WARDROBE, [NODE_WARDROBE])` in the background, which set `wardrobe_native::IN_WARDROBE = true` even when the player never opened the Wardrobe. Because intimacy happened inside the safehouse, `in_wardrobe` stayed `true` and blocked `update_intimacy_auto_align` on every frame (and immediately triggered `should_auto_reset_align`).
+  - Added `height::is_shop_menu_active()` checking GTA VI's live `g_UiAppMgr` (`SHOP_MENU` `0x4CE0_2008` active state == `2`) so background safehouse catalog preloads never set `in_wardrobe_ui = true` or block intimacy auto-alignment / spuriously reset manual alignment.
+  - Added diagnostic logging on `auto_align` toggle/mode changes and rig-read failures so future logs immediately surface exact state (`enabled`, `yield_in_intimacy`, `mode`, `scale`, `in_wardrobe_flag`, `shop_menu_ui`).
+
+## v0.1.22-beta.19
+
+- **Fixed Legacy Menu Opening Alongside Wardrobe UI When Entering Clothes from Phone OS (`lib.rs`)**:
+  - Kept every clothing subpage (`Wearing now`, `Ready-made outfits`, `Search everything`, `By ID`, and style/preview lists, including search) on the wardrobe screen (`drawn_by_mod()`) while opened from Phone OS so the legacy VIper overlay menu never pops up alongside or instead of the wardrobe UI.
+  - Backing out of `Clothes` to the main menu while on Phone OS now closes the overlay cleanly and re-arms VIper Phone OS's mirror session (`viper-phone-os.os_open_mod`) so you land straight back on the 3D phone glass instead of popping up the legacy menu.
+- **Fixed Intimacy Auto-Alignment Not Reactivating on Subsequent Sessions After Alignment Reset (`height.rs`, `lib.rs`)**:
+  - Cleared stale contact hysteresis (`AUTO_ALIGN_ACTIVE_CONTACT`) on `reset_align`, kept `AUTO_ALIGN_ENABLED` synchronized with `auto_align_intimacy`, cleared stale `IN_WARDROBE` state when moving `> 3 m` away or entering a vehicle, extended auto-alignment + auto-reset to cover spawned scaled companion leads (after character switches), and widened partner candidate discovery to `2.50 m` (preserving the exact `0.58 m / 0.72 m` bone-pair contact threshold).
+
+## v0.1.22-beta.18
+
+- Phone OS now shows Clothes and its clothing and accessory categories on the wardrobe screen as soon as you enter them. Back returns to the phone at the main menu. This respects the Wardrobe screen and Camera in the menu settings.
+- Wardrobe category selection now ignores cached catalog paths for other categories. Back no longer reopens the previous category when the game refreshes its catalog.
+
 ## v0.1.22-beta.17
 
 - CDN cache-bust rebuild of `v0.1.22-beta.16` (identical fixes & features).

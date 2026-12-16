@@ -633,11 +633,64 @@ static SLOT_LAST_SHIFT_MM: [[AtomicI32; 3]; 2] = [
     [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)],
     [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)],
 ];
+/// Maximum per-axis auto-alignment offset in millimetres (`±120 cm`), generous enough for
+/// wide-gap animations across `0.50x`–`2.00x` scales without runaway teleports.
+pub const AUTO_ALIGN_MAX_MM: i32 = 1200;
+
 static AUTO_ALIGN_ENABLED: AtomicBool = AtomicBool::new(true);
 /// Encoded `AlignContactMode` (`0=Auto, 1=Pelvis, 2=Oral, 3=Hand`).
 static AUTO_ALIGN_MODE: AtomicU32 = AtomicU32::new(0);
 /// Encoded currently active `ActiveContact` per protagonist slot (`0=None, 1=Pelvis, 2=OralTo, 3=OralFrom, 4=HandTo, 5=HandFrom`).
 static AUTO_ALIGN_ACTIVE_CONTACT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// Live auto-alignment telemetry per slot for the optional Targeting & Diagnostic HUD.
+static AUTO_ALIGN_ROOT_MM: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+static AUTO_ALIGN_GAP_MM: [[AtomicI32; 3]; 2] = [
+    [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)],
+    [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)],
+];
+static AUTO_ALIGN_TARGET_MM: [[AtomicI32; 3]; 2] = [
+    [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)],
+    [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)],
+];
+static AUTO_ALIGN_CLAMPED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static AUTO_ALIGN_SCENE_PAIRED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static AUTO_ALIGN_FROM_ANIM: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// Live vanilla bone-pair distances `[pelvis_mm, min_oral_mm, min_hand_mm]` for the diagnostic HUD.
+static AUTO_ALIGN_DISTS_MM: [[AtomicI32; 3]; 2] = [
+    [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)],
+    [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)],
+];
+
+/// Non-overridable contact target locked directly from an active animation/stage name or `oral_role`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimTargetLock {
+    Pelvis,
+    OralToPartner,
+    OralFromPartner,
+    OralAuto,
+    HandAuto,
+}
+
+/// Active intimacy scene hint parsed from `bbc-mods.log` (or native anim clip name).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimSceneHint {
+    pub stage_name: String,
+    pub lock: Option<AnimTargetLock>,
+}
+
+/// Live snapshot of auto-alignment targeting & gap telemetry for the diagnostic HUD.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutoAlignTelemetry {
+    pub contact: ActiveContact,
+    pub scene_paired: bool,
+    pub from_anim: bool,
+    pub root_dist_mm: i32,
+    pub dists_mm: [i32; 3],
+    pub gap_mm: [i32; 3],
+    pub target_mm: [i32; 3],
+    pub applied_mm: [i32; 3],
+    pub clamped: bool,
+}
 
 /// Contact-anchor selection mode for context-aware intimacy auto-alignment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -708,6 +761,15 @@ impl AlignContactMode {
             Self::Hand => "Hand <-> Pelvis",
         }
     }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Pelvis => "Pelvis ONLY",
+            Self::Oral => "Oral ONLY",
+            Self::Hand => "Hand ONLY",
+        }
+    }
 }
 
 /// Live classified intimacy contact pair between protagonist (`A`) and partner (`B`).
@@ -753,6 +815,17 @@ impl ActiveContact {
             Self::OralFromPartner => "Oral (Partner Head -> Pelvis)",
             Self::HandToPartner => "Hand -> Partner Pelvis",
             Self::HandFromPartner => "Partner Hand -> Pelvis",
+        }
+    }
+
+    pub fn hud_label(self) -> &'static str {
+        match self {
+            Self::None => "IDLE (Free roam)",
+            Self::PelvisToPelvis => "PELVIS <-> PELVIS",
+            Self::OralToPartner => "ORAL (My Head -> Partner)",
+            Self::OralFromPartner => "ORAL (Partner Head -> Me)",
+            Self::HandToPartner => "HAND (My Hand -> Partner)",
+            Self::HandFromPartner => "HAND (Partner Hand -> Me)",
         }
     }
 }
@@ -829,15 +902,9 @@ fn vec_norm(v: [f32; 3]) -> Option<[f32; 3]> {
     }
 }
 
-/// Classifies the active close-contact bone pair between protagonist `a` and partner `b` in
-/// vanilla (unscaled) world space, applying `0.08 m` hysteresis against `prev` to prevent chatter.
-/// Returns `ActiveContact::None` when peds are merely standing near each other (`min_dist >= 0.58 m`).
-pub fn classify_intimacy_contact(
-    a: &AnchorRig,
-    b: &AnchorRig,
-    mode: AlignContactMode,
-    prev: ActiveContact,
-) -> ActiveContact {
+/// Computes vanilla-space bone-pair distances `(root_dist, d_pel, d_oral_to, d_oral_from, d_hand_to, d_hand_from)`.
+#[inline]
+pub fn contact_pair_distances(a: &AnchorRig, b: &AnchorRig) -> (f32, f32, f32, f32, f32, f32) {
     let a_pel = a.vanilla_world(a.pelvis_local);
     let a_head = a.vanilla_world(a.head_local);
     let a_lh = a.vanilla_world(a.l_hand_local);
@@ -848,20 +915,242 @@ pub fn classify_intimacy_contact(
     let b_lh = b.vanilla_world(b.l_hand_local);
     let b_rh = b.vanilla_world(b.r_hand_local);
 
+    let root_dist = sqrt_f32(dist_sq(a.pos, b.pos));
     let d_pel = sqrt_f32(dist_sq(a_pel, b_pel));
     let d_oral_to = sqrt_f32(dist_sq(a_head, b_pel));
     let d_oral_from = sqrt_f32(dist_sq(a_pel, b_head));
     let d_hand_to = sqrt_f32(dist_sq(a_lh, b_pel).min(dist_sq(a_rh, b_pel)));
     let d_hand_from = sqrt_f32(dist_sq(a_pel, b_lh).min(dist_sq(a_pel, b_rh)));
+    (root_dist, d_pel, d_oral_to, d_oral_from, d_hand_to, d_hand_from)
+}
 
-    // Forced mode overrides still require genuine partner proximity (< 1.25 m).
-    let root_dist = sqrt_f32(dist_sq(a.pos, b.pos));
+/// Returns `true` ONLY when `a` and `b` are genuinely in a stationary paired/intimacy scene
+/// (suppressing false activation in free roam when walking or standing next to a companion).
+///
+/// Physics basis (RAGE / GTA VI + `bbc-mods`):
+/// - Normal colliding on-foot peds have solid ~0.35 m capsules (`root_dist >= 0.70 m`), upright
+///   posture, and non-zero locomotion speed when walking past each other.
+/// - Synced intimacy scenes disable collision & freeze both peds (`speed ~ 0.0`) onto a shared
+///   scene anchor (`root_dist ~ 0.02-0.25 m < 0.58 m`), or place them in non-upright / tight
+///   intimate bone contact (`d_pel < 0.48 m`, `d_oral < 0.42 m`, or direct `d_hand < 0.24 m`).
+#[inline]
+pub fn is_paired_scene(
+    a: &AnchorRig,
+    b: &AnchorRig,
+    my_speed: f32,
+    partner_speed: f32,
+) -> bool {
+    if !my_speed.is_finite() || !partner_speed.is_finite() {
+        return false;
+    }
+    if my_speed > 0.12 || partner_speed > 0.12 {
+        return false;
+    }
+    let (root_dist, d_pel, d_oral_to, d_oral_from, d_hand_to, d_hand_from) =
+        contact_pair_distances(a, b);
+    // 1. Overlapping / shared scene anchor (physically impossible for colliding free-roam peds!).
+    if root_dist < 0.58 {
+        return true;
+    }
+    // 2. Non-upright (kneeling / lying / bent) offset furniture paired scene.
+    let d_oral = d_oral_to.min(d_oral_from);
+    if (!a.upright || !b.upright) && root_dist < 1.35 && d_pel.min(d_oral) < 0.58 {
+        return true;
+    }
+    // 3. Tight intimate contact even when standing upright (wall / carry / direct hand contact).
+    let d_hand = d_hand_to.min(d_hand_from);
+    d_pel < 0.48 || d_oral < 0.42 || d_hand < 0.24
+}
+
+/// Classifies a stage/animation name (and optional explicit `oral_role` from `bbc-mods`) into a
+/// non-overridable `AnimTargetLock` for `AlignContactMode::Auto`.
+/// Returns `None` for generic/ambiguous stage names (e.g. `"Bed Edge Foreplay"`) so `Auto` falls
+/// back cleanly to live bone-distance geometry.
+pub fn classify_anim_name(
+    stage_name: &str,
+    oral_role: Option<&str>,
+    is_male_slot: bool,
+) -> Option<AnimTargetLock> {
+    // 1. Explicit `oral_role` metadata is 100% authoritative.
+    if let Some(role) = oral_role {
+        match role.trim() {
+            "FemaleToMale" => {
+                return Some(if is_male_slot {
+                    AnimTargetLock::OralFromPartner
+                } else {
+                    AnimTargetLock::OralToPartner
+                });
+            }
+            "MaleToFemale" => {
+                return Some(if is_male_slot {
+                    AnimTargetLock::OralToPartner
+                } else {
+                    AnimTargetLock::OralFromPartner
+                });
+            }
+            "Mutual69" => return Some(AnimTargetLock::OralAuto),
+            _ => {}
+        }
+    }
+
+    let lower = stage_name.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+
+    // 2. Explicit Oral animation names (highest priority — e.g. "Cunnilingus & Fingering" -> Oral).
+    if has(&["cunnilingus", "facesit", "face sit"]) {
+        return Some(if is_male_slot {
+            AnimTargetLock::OralToPartner
+        } else {
+            AnimTargetLock::OralFromPartner
+        });
+    }
+    if has(&["blowjob", "deepthroat", "headjob", "suck"]) {
+        return Some(if is_male_slot {
+            AnimTargetLock::OralFromPartner
+        } else {
+            AnimTargetLock::OralToPartner
+        });
+    }
+    if has(&["oral", "69", "sixty-nine", "sixty nine", "sixtynine", "bj", "lick", "mouth", "throat"]) {
+        return Some(AnimTargetLock::OralAuto);
+    }
+
+    // 3. Explicit Hand / Fingering animation names (checked before Pelvis so "Deep Vaginal Fingering" -> Hand,
+    //    while Oral was already checked above so "Cunnilingus & Fingering" -> Oral!).
+    if has(&["handjob", "carhand", "fingering", "clit rub", "clit & breast", "hj", "stroke"]) {
+        return Some(AnimTargetLock::HandAuto);
+    }
+
+    // 4. Explicit Pelvis / Penetration animation names (non-overridable by hands on hips!).
+    if has(&[
+        "cowgirl",
+        "missionary",
+        "doggy",
+        "penetr",
+        "anal",
+        "vaginal",
+        "riding",
+        "spooning",
+        "lotus",
+        "amazon",
+        "prone",
+        "bentover",
+        "bent over",
+        "carlap",
+        "seated sex",
+        "bed edge sex",
+        "lap ride",
+        "low ride",
+        "squat ride",
+        "standing rear",
+        "bedtime",
+        "reverse cg",
+        "carry embrace",
+    ]) {
+        return Some(AnimTargetLock::Pelvis);
+    }
+    // Hot CofVIe `Edge*` scenes (e.g. `EdgeMissionary` / `EdgeDoggy` / `EdgeSeated`) when not already matched as Oral/Hand.
+    if lower.starts_with("edge") && !lower.contains("foreplay") {
+        return Some(AnimTargetLock::Pelvis);
+    }
+
+    None
+}
+
+/// Scans `plugins/hotcofvie/hotcofvie.log` text backwards to find the most recent Hot CofVIe scene
+/// (`hotcoffee: <Scene> started`, `hotcoffee: swapped to <Scene>`, or `hotcoffee: ended`).
+pub fn parse_hotcofvie_log_tail(log_text: &str, is_male_slot: bool) -> Option<AnimSceneHint> {
+    for line in log_text.lines().rev() {
+        let Some(pos) = line.find("hotcoffee:") else { continue };
+        let msg = line[pos + 10..].trim();
+        if msg.starts_with("ended") {
+            return None;
+        }
+        if let Some(scene) = msg.strip_prefix("swapped to ") {
+            let scene_name = scene.split_whitespace().next().unwrap_or("").trim();
+            if !scene_name.is_empty() {
+                let lock = classify_anim_name(scene_name, None, is_male_slot);
+                return Some(AnimSceneHint { stage_name: String::from(scene_name), lock });
+            }
+        }
+        if let Some(prefix) = msg.strip_suffix(" started") {
+            let scene_name = prefix.trim();
+            if !scene_name.is_empty() {
+                let lock = classify_anim_name(scene_name, None, is_male_slot);
+                return Some(AnimSceneHint { stage_name: String::from(scene_name), lock });
+            }
+        }
+    }
+    None
+}
+
+/// Scans `bbc-mods.log` text backwards to find the most recent intimacy scene state (`STARTED`,
+/// `switched to stage`, or `STOPPED`). Returns `None` if no intimacy scene is currently active.
+pub fn parse_bbc_log_tail(log_text: &str, is_male_slot: bool) -> Option<AnimSceneHint> {
+    for line in log_text.lines().rev() {
+        if line.contains("intimacy: scene STOPPED") {
+            return None;
+        }
+        if let Some(pos) = line.find("intimacy: switched to stage #") {
+            let rest = &line[pos..];
+            let stage_name = extract_single_quoted(rest).unwrap_or("");
+            let oral_role = rest.find("oral_role=").map(|i| {
+                let s = &rest[i + 10..];
+                s.split(|c: char| c == ')' || c == ',' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("")
+            });
+            let lock = classify_anim_name(stage_name, oral_role, is_male_slot);
+            return Some(AnimSceneHint { stage_name: String::from(stage_name), lock });
+        }
+        if let Some(pos) = line.find("intimacy: scene STARTED") {
+            let rest = &line[pos..];
+            if let Some(sp) = rest.find("stage='") {
+                let stage_name = extract_single_quoted(&rest[sp..]).unwrap_or("");
+                let lock = classify_anim_name(stage_name, None, is_male_slot);
+                return Some(AnimSceneHint { stage_name: String::from(stage_name), lock });
+            }
+        }
+    }
+    None
+}
+
+fn extract_single_quoted(s: &str) -> Option<&str> {
+    let start = s.find('\'')?;
+    let rest = &s[start + 1..];
+    let end = rest.find('\'')?;
+    Some(&rest[..end])
+}
+
+/// Classifies the active close-contact bone pair between protagonist `a` and partner `b` in
+/// vanilla (unscaled) world space, applying `0.08 m` hysteresis against `prev` to prevent chatter.
+/// When `mode == AlignContactMode::Auto` and `anim_lock` is `Some(...)`, the animation-declared
+/// target is **strictly locked (non-overridable by distance heuristics)**.
+/// Returns `ActiveContact::None` in free roam (via `is_paired_scene`) or when no pair is within
+/// the enter/hold threshold (`0.78 m` / `0.92 m`).
+pub fn classify_intimacy_contact(
+    a: &AnchorRig,
+    b: &AnchorRig,
+    mode: AlignContactMode,
+    prev: ActiveContact,
+    my_speed: f32,
+    partner_speed: f32,
+    anim_lock: Option<AnimTargetLock>,
+) -> ActiveContact {
+    if !is_paired_scene(a, b, my_speed, partner_speed) {
+        return ActiveContact::None;
+    }
+
+    let (root_dist, d_pel, d_oral_to, d_oral_from, d_hand_to, d_hand_from) =
+        contact_pair_distances(a, b);
+
+    // Forced mode overrides still require genuine partner proximity (< 1.85 m) and paired-scene gate.
     match mode {
         AlignContactMode::Pelvis => {
-            return if root_dist < 1.35 { ActiveContact::PelvisToPelvis } else { ActiveContact::None };
+            return if root_dist < 1.85 { ActiveContact::PelvisToPelvis } else { ActiveContact::None };
         }
         AlignContactMode::Oral => {
-            if root_dist >= 1.35 {
+            if root_dist >= 1.85 {
                 return ActiveContact::None;
             }
             return if d_oral_to <= d_oral_from {
@@ -871,7 +1160,7 @@ pub fn classify_intimacy_contact(
             };
         }
         AlignContactMode::Hand => {
-            if root_dist >= 1.35 {
+            if root_dist >= 1.85 {
                 return ActiveContact::None;
             }
             return if d_hand_to <= d_hand_from {
@@ -883,32 +1172,83 @@ pub fn classify_intimacy_contact(
         AlignContactMode::Auto => {}
     }
 
-    let candidates = [
-        (ActiveContact::PelvisToPelvis, d_pel),
-        (ActiveContact::OralToPartner, d_oral_to),
-        (ActiveContact::OralFromPartner, d_oral_from),
-        (ActiveContact::HandToPartner, d_hand_to),
-        (ActiveContact::HandFromPartner, d_hand_from),
-    ];
+    // Non-overridable animation-name / oral_role lock when Auto is active!
+    if let Some(lock) = anim_lock {
+        if root_dist < 1.85 {
+            return match lock {
+                AnimTargetLock::Pelvis => ActiveContact::PelvisToPelvis,
+                AnimTargetLock::OralToPartner => ActiveContact::OralToPartner,
+                AnimTargetLock::OralFromPartner => ActiveContact::OralFromPartner,
+                AnimTargetLock::OralAuto => {
+                    if d_oral_to <= d_oral_from {
+                        ActiveContact::OralToPartner
+                    } else {
+                        ActiveContact::OralFromPartner
+                    }
+                }
+                AnimTargetLock::HandAuto => {
+                    if d_hand_to <= d_hand_from {
+                        ActiveContact::HandToPartner
+                    } else {
+                        ActiveContact::HandFromPartner
+                    }
+                }
+            };
+        }
+    }
+
+    // Anatomical priority scoring:
+    // - Oral gets a small -4 cm preference when head is genuinely at pelvis (< 0.42 m) while
+    //   pelvises are separated (> 0.42 m).
+    // - Hand carries a +18 cm penalty and only competes when neither Pelvis nor Oral is already
+    //   in tight contact (< 0.45 m), so hands resting on hips/waist during penetration NEVER steal
+    //   targeting from Pelvis <-> Pelvis!
+    let d_oral_min = d_oral_to.min(d_oral_from);
+    let oral_bonus = if d_oral_min < 0.42 && d_pel > 0.42 { -0.04 } else { 0.0 };
+    let allow_hand = d_pel > 0.45 && d_oral_min > 0.45;
 
     let mut best = ActiveContact::None;
     let mut best_score = f32::INFINITY;
     let mut min_raw = f32::INFINITY;
-    for &(kind, raw_d) in &candidates {
+
+    let primary = [
+        (ActiveContact::PelvisToPelvis, d_pel, 0.0f32),
+        (ActiveContact::OralToPartner, d_oral_to, oral_bonus),
+        (ActiveContact::OralFromPartner, d_oral_from, oral_bonus),
+    ];
+    for &(kind, raw_d, bias) in &primary {
         if raw_d < min_raw {
             min_raw = raw_d;
         }
-        // Apply 8 cm hysteresis bonus to keep the active contact stable across rhythmic motion.
-        let score = if kind == prev { raw_d - 0.08 } else { raw_d };
+        let hyst = if kind == prev { -0.08 } else { 0.0 };
+        let score = raw_d + bias + hyst;
         if score < best_score {
             best_score = score;
             best = kind;
         }
     }
 
-    // Require genuine physical bone-pair proximity (< 0.58 m to enter, < 0.72 m to hold) so
-    // casual standing/walking beside a companion NEVER triggers auto-alignment!
-    let thresh = if prev == ActiveContact::None { 0.58 } else { 0.72 };
+    if allow_hand {
+        let hands = [
+            (ActiveContact::HandToPartner, d_hand_to),
+            (ActiveContact::HandFromPartner, d_hand_from),
+        ];
+        for &(kind, raw_d) in &hands {
+            if raw_d < 0.45 {
+                if raw_d < min_raw {
+                    min_raw = raw_d;
+                }
+                let hyst = if kind == prev { -0.08 } else { 0.0 };
+                let score = raw_d + 0.18 + hyst;
+                if score < best_score {
+                    best_score = score;
+                    best = kind;
+                }
+            }
+        }
+    }
+
+    let thresh = if prev == ActiveContact::None { 0.78 } else { 0.92 };
     if min_raw <= thresh { best } else { ActiveContact::None }
 }
 
@@ -955,12 +1295,55 @@ pub fn set_auto_align_config(enabled: bool, mode: AlignContactMode) {
     }
 }
 
+/// Returns whether the lock-free intimacy auto-alignment atomic is currently enabled.
+#[inline]
+pub fn auto_align_enabled() -> bool {
+    AUTO_ALIGN_ENABLED.load(Ordering::Acquire)
+}
+
 pub fn clear_auto_align(slot: usize) {
     if slot < 2 {
         for ax in 0..3 {
             SLOT_AUTO_ALIGN_MM[slot][ax].store(0, Ordering::Release);
+            AUTO_ALIGN_GAP_MM[slot][ax].store(0, Ordering::Release);
+            AUTO_ALIGN_TARGET_MM[slot][ax].store(0, Ordering::Release);
+            AUTO_ALIGN_DISTS_MM[slot][ax].store(0, Ordering::Release);
         }
         AUTO_ALIGN_ACTIVE_CONTACT[slot].store(0, Ordering::Release);
+        AUTO_ALIGN_ROOT_MM[slot].store(0, Ordering::Release);
+        AUTO_ALIGN_CLAMPED[slot].store(false, Ordering::Release);
+        AUTO_ALIGN_SCENE_PAIRED[slot].store(false, Ordering::Release);
+        AUTO_ALIGN_FROM_ANIM[slot].store(false, Ordering::Release);
+    }
+}
+
+/// Returns the latest live auto-alignment targeting & gap telemetry snapshot for `slot`.
+pub fn auto_align_telemetry(slot: usize) -> AutoAlignTelemetry {
+    if slot >= 2 {
+        return AutoAlignTelemetry::default();
+    }
+    AutoAlignTelemetry {
+        contact: active_auto_contact(slot),
+        scene_paired: AUTO_ALIGN_SCENE_PAIRED[slot].load(Ordering::Acquire),
+        from_anim: AUTO_ALIGN_FROM_ANIM[slot].load(Ordering::Acquire),
+        root_dist_mm: AUTO_ALIGN_ROOT_MM[slot].load(Ordering::Acquire),
+        dists_mm: [
+            AUTO_ALIGN_DISTS_MM[slot][0].load(Ordering::Acquire),
+            AUTO_ALIGN_DISTS_MM[slot][1].load(Ordering::Acquire),
+            AUTO_ALIGN_DISTS_MM[slot][2].load(Ordering::Acquire),
+        ],
+        gap_mm: [
+            AUTO_ALIGN_GAP_MM[slot][0].load(Ordering::Acquire),
+            AUTO_ALIGN_GAP_MM[slot][1].load(Ordering::Acquire),
+            AUTO_ALIGN_GAP_MM[slot][2].load(Ordering::Acquire),
+        ],
+        target_mm: [
+            AUTO_ALIGN_TARGET_MM[slot][0].load(Ordering::Acquire),
+            AUTO_ALIGN_TARGET_MM[slot][1].load(Ordering::Acquire),
+            AUTO_ALIGN_TARGET_MM[slot][2].load(Ordering::Acquire),
+        ],
+        applied_mm: get_auto_align_mm(slot),
+        clamped: AUTO_ALIGN_CLAMPED[slot].load(Ordering::Acquire),
     }
 }
 
@@ -988,7 +1371,11 @@ pub fn decay_auto_align(slot: usize) {
         return;
     }
     AUTO_ALIGN_ACTIVE_CONTACT[slot].store(0, Ordering::Release);
+    AUTO_ALIGN_CLAMPED[slot].store(false, Ordering::Release);
+    AUTO_ALIGN_SCENE_PAIRED[slot].store(false, Ordering::Release);
+    AUTO_ALIGN_FROM_ANIM[slot].store(false, Ordering::Release);
     for ax in 0..3 {
+        AUTO_ALIGN_TARGET_MM[slot][ax].store(0, Ordering::Release);
         let cur = SLOT_AUTO_ALIGN_MM[slot][ax].load(Ordering::Acquire);
         if cur != 0 {
             let next = if cur.abs() <= 4 { 0 } else { (cur * 3) / 4 };
@@ -1003,9 +1390,9 @@ pub fn combined_align_mm(slot: usize) -> [i32; 3] {
     let m = get_align_mm(slot);
     let a = get_auto_align_mm(slot);
     [
-        m[0].saturating_add(a[0]).clamp(-1200, 1200),
-        m[1].saturating_add(a[1]).clamp(-1200, 1200),
-        m[2].saturating_add(a[2]).clamp(-1650, 1650),
+        m[0].saturating_add(a[0]).clamp(-1800, 1800),
+        m[1].saturating_add(a[1]).clamp(-1800, 1800),
+        m[2].saturating_add(a[2]).clamp(-2200, 2200),
     ]
 }
 
@@ -1027,6 +1414,38 @@ pub fn should_auto_reset_align(
         return false;
     }
     dist_sq(anchor_pos, cur_pos) > 1.25 * 1.25
+}
+
+static HAIR_RIGID_LBS: AtomicBool = AtomicBool::new(false);
+
+/// Controls whether scaled strand hair keeps live GPU `smh_sim` strand physics (`false`, default —
+/// only clearing unscaled 1.0x body collision capsules `groom[+0xAB]`) or forces rigid LBS skinning (`true`).
+pub fn set_hair_rigid_lbs(rigid: bool) {
+    HAIR_RIGID_LBS.store(rigid, Ordering::Release);
+}
+
+pub fn hair_rigid_lbs() -> bool {
+    HAIR_RIGID_LBS.load(Ordering::Acquire)
+}
+
+/// Returns `true` when a tracked protagonist's skeleton is scaled or shifted away from vanilla
+/// standing posture, so strand hair (`smhGroomInstance::BuildSimDispatch`) and dynamic cloth
+/// (`CAnimDirectorComponentSecMo::SyncNodeFlags`/`InitNodeFlags`) should route through Rockstar's
+/// native LBS skinned path instead of colliding against unscaled/unshifted 1.0x vanilla body
+/// OBB/capsule colliders (which otherwise make long hair and shirts/jackets float on an invisible
+/// vanilla-height back and shoulders).
+#[inline]
+pub fn should_use_skinned_hair_cloth(
+    mult_x100: u16,
+    head_x100: u16,
+    yielding: bool,
+    shift_mm: [i32; 3],
+) -> bool {
+    if yielding {
+        return false;
+    }
+    let has_shift = shift_mm[0] != 0 || shift_mm[1] != 0 || shift_mm[2] != 0;
+    mult_x100 != VANILLA_X100 || head_x100 != VANILLA_X100 || has_shift
 }
 
 /// Computes the safe quantized AABB `(min, max)` for GTA VI's `smhGroomInstance::UpdateBBox`
@@ -1146,12 +1565,14 @@ pub fn nudge_align_mm(slot: usize, axis: usize, delta_mm: i32) -> [i32; 3] {
     get_align_mm(slot)
 }
 
-/// Resets manual scene/intimacy alignment offset for `slot` back to `(0, 0, 0)`.
+/// Resets manual scene/intimacy alignment offset for `slot` back to `(0, 0, 0)` and clears any
+/// stale contact hysteresis so the next intimacy session re-acquires auto-alignment cleanly.
 pub fn reset_align(slot: usize) {
     if slot < 2 {
         for ax in 0..3 {
             SLOT_ALIGN_MM[slot][ax].store(0, Ordering::Release);
         }
+        AUTO_ALIGN_ACTIVE_CONTACT[slot].store(0, Ordering::Release);
     }
 }
 
@@ -1208,7 +1629,7 @@ pub fn yield_in_intimacy() -> bool {
 }
 
 #[inline]
-fn slot_yielding_active(slot: usize) -> bool {
+pub fn slot_yielding_active(slot: usize) -> bool {
     slot < 2 && YIELD_IN_INTIMACY.load(Ordering::Acquire) && SLOT_YIELDING[slot].load(Ordering::Acquire)
 }
 
@@ -1615,6 +2036,31 @@ mod runtime {
     const RVA_SMH_COMPUTE_BBOX: u32 = 0x04ED_E150;
     const PART_CLASS_BODY_HAIR: u32 = 0xA228_CC57;
 
+    /// Verified GTA VI 1.0.2.1 `smhGroomInstance::BuildSimDispatch(groom, out_dispatch)` (`0x1451FC540`).
+    /// Exact 14-byte RIP-free prologue (`push r15..rbx; sub rsp, 0x60`).
+    const RVA_SMH_BUILD_SIM_DISPATCH: u32 = 0x051F_C540;
+    const PROLOGUE_SMH_BUILD_SIM_DISPATCH: &[u8] = &[
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x60,
+    ];
+
+    /// Verified GTA VI 1.0.2.1 `crExpressions::ProcessAll(exprs, frame_proxy, ctx, scratch, a5, a6)` (`0x14011B580`).
+    /// Exact 16-byte RIP-free prologue (`push rbp; push r15..rbx; sub rsp, 0x78`).
+    const RVA_CR_EXPR_PROCESS_ALL: u32 = 0x0011_B580;
+    const PROLOGUE_CR_EXPR_PROCESS_ALL: &[u8] = &[
+        0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
+        0x78,
+    ];
+
+    /// Verified GTA VI 1.0.2.1 `fwAnimDirector::UpdateSecondaryMotion(anim_dir, dt, arg2)` (`0x144EECDC0`)
+    /// & `CAnimDirectorComponentSecMo` component-type global (`0x14AB83D80`).
+    /// Used ONLY for a 100% read-only one-shot diagnostic probe of `[secmo + 0xC4]` / `[secmo + 0xC8]`
+    /// (ZERO mutation to any cloth/secmo field!).
+    const RVA_ANIM_DIR_UPDATE_MOTION: u32 = 0x04EE_CDC0;
+    const PROLOGUE_ANIM_DIR_UPDATE_MOTION: &[u8] = &[
+        0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x78,
+    ];
+    const RVA_SECMO_COMP_TYPE: usize = 0x0AB8_3D80;
+
     /// Verified GTA VI 1.0.2.1 `GetEntitySkeleton(ent) -> crSkeleton*` (`0x144E258A0`).
     const RVA_GET_ENTITY_SKELETON: u32 = 0x04E2_58A0;
     const PROLOGUE_GET_ENTITY_SKELETON: &[u8] = &[
@@ -1645,6 +2091,82 @@ mod runtime {
     static ORIG_POSE_UPDATE: AtomicUsize = AtomicUsize::new(0);
     static ORIG_SKEL_UPDATE: AtomicUsize = AtomicUsize::new(0);
     static ORIG_SMH_UPDATE_BBOX: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_SMH_BUILD_SIM_DISPATCH: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_CR_EXPR_PROCESS_ALL: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_ANIM_DIR_UPDATE_MOTION: AtomicUsize = AtomicUsize::new(0);
+    static FACE_EXPR_LOGGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    static SECMO_PROBE_LOGGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+    const MAX_GROOMS_PER_SLOT: usize = 32;
+    static ACTIVE_GROOMS: [[AtomicUsize; MAX_GROOMS_PER_SLOT]; 2] = [
+        [const { AtomicUsize::new(0) }; MAX_GROOMS_PER_SLOT],
+        [const { AtomicUsize::new(0) }; MAX_GROOMS_PER_SLOT],
+    ];
+    static GROOM_NEEDS_RESET: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    static SMH_SIM_SKINNED_LOGGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+    fn track_slot_groom(slot: usize, groom: usize) {
+        if slot >= 2 || groom == 0 {
+            return;
+        }
+        let table = &ACTIVE_GROOMS[slot];
+        for entry in table {
+            if entry.load(Ordering::Acquire) == groom {
+                return;
+            }
+        }
+        for entry in table {
+            let cur = entry.load(Ordering::Acquire);
+            if cur == groom {
+                return;
+            }
+            if cur == 0
+                && entry
+                    .compare_exchange(0, groom, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    fn find_slot_for_groom(groom: usize) -> Option<usize> {
+        if groom == 0 {
+            return None;
+        }
+        for slot in 0..2 {
+            for entry in &ACTIVE_GROOMS[slot] {
+                if entry.load(Ordering::Acquire) == groom {
+                    return Some(slot);
+                }
+            }
+        }
+        None
+    }
+
+    fn slot_needs_skinned_hair_cloth(slot: usize) -> bool {
+        if slot >= 2 {
+            return false;
+        }
+        let shift_mm = [
+            SLOT_LAST_SHIFT_MM[slot][0].load(Ordering::Acquire),
+            SLOT_LAST_SHIFT_MM[slot][1].load(Ordering::Acquire),
+            SLOT_LAST_SHIFT_MM[slot][2].load(Ordering::Acquire),
+        ];
+        let yielding = slot_yielding_active(slot);
+        let mut mult_x100 = VANILLA_X100;
+        let mut head_x100 = VANILLA_X100;
+        for i in 0..MAX_TRACKED_PEDS {
+            if TRACKED_ADDR[i].load(Ordering::Acquire) != 0
+                && TRACKED_SLOT[i].load(Ordering::Acquire) as usize == slot
+            {
+                mult_x100 = TRACKED_MULT_X100[i].load(Ordering::Acquire) as u16;
+                head_x100 = TRACKED_HEAD_X100[i].load(Ordering::Acquire) as u16;
+                break;
+            }
+        }
+        should_use_skinned_hair_cloth(mult_x100, head_x100, yielding, shift_mm)
+    }
 
     #[repr(C, align(16))]
     struct AlignedVec4([f32; 4]);
@@ -1735,10 +2257,9 @@ mod runtime {
         if ok != 0 && idx >= 0 { idx } else { -1 }
     }
 
-    /// Read-only check whether GTA VI's native `cellphone` `UIApp` (`0xC44A_10D7`) is active
-    /// (verified `IsUIAppActive`: `byte [app + 0x3A] == 2`). Used so opening Appearance Menu from
-    /// VIper Phone OS does NOT hijack the camera away from the player's 3D phone!
-    pub fn is_cellphone_active() -> bool {
+    /// Read-only check whether a GTA VI `UIApp` (`app_hash`) is currently active in `g_UiAppMgr`
+    /// (verified `IsUIAppActive`: `byte [app + 0x3A] == 2`).
+    pub fn is_ui_app_active(app_hash: u32) -> bool {
         let base = hooks::game_base();
         if base == 0 {
             return false;
@@ -1751,13 +2272,27 @@ mod runtime {
         };
         let count = rd::<u16>(mgr + 0x28).unwrap_or(0).min(64) as usize;
         for i in 0..count {
-            if rd::<u32>(entries + i * 16) == Some(CELLPHONE_APP_HASH) {
+            if rd::<u32>(entries + i * 16) == Some(app_hash) {
                 if let Some(app) = rd::<usize>(entries + i * 16 + 8).filter(|&p| valid_ptr(p)) {
                     return rd::<u8>(app + 0x3A) == Some(2);
                 }
             }
         }
         false
+    }
+
+    /// Read-only check whether GTA VI's native `cellphone` `UIApp` (`0xC44A_10D7`) is active.
+    /// Used so opening Appearance Menu from VIper Phone OS does NOT hijack the camera away from
+    /// the player's 3D phone!
+    pub fn is_cellphone_active() -> bool {
+        is_ui_app_active(CELLPHONE_APP_HASH)
+    }
+
+    /// Read-only check whether GTA VI's native `SHOP_MENU` (`0x4CE0_2008`, Safehouse Wardrobe /
+    /// shops) `UIApp` is actually active on screen (distinguishes real Wardrobe open from
+    /// background safehouse catalog preloads!).
+    pub fn is_shop_menu_active() -> bool {
+        is_ui_app_active(0x4CE0_2008)
     }
 
     #[inline]
@@ -2181,7 +2716,8 @@ mod runtime {
         }
         if want_align {
             let eff_scale = if want_height { from_x100(mult_x100) } else { 1.0 };
-            let inv = (1.0 / eff_scale).clamp(0.5, 2.0);
+            let nat = cached_natural_scale(slot).unwrap_or(1.0);
+            let inv = (1.0 / (nat * eff_scale)).clamp(0.45, 2.25);
             shift_x += (align_mm[0] as f32 * 0.001) * inv;
             shift_y += (align_mm[1] as f32 * 0.001) * inv;
             shift_z += (align_mm[2] as f32 * 0.001) * inv;
@@ -2330,6 +2866,7 @@ mod runtime {
         let Some((entry_i, _ped, slot, mult_x100, head_x100, _jig)) = match_tracked_for_skel(skel) else {
             return;
         };
+        track_slot_groom(slot, groom);
         let shift_mm = [
             SLOT_LAST_SHIFT_MM[slot][0].load(Ordering::Acquire),
             SLOT_LAST_SHIFT_MM[slot][1].load(Ordering::Acquire),
@@ -2444,6 +2981,212 @@ mod runtime {
         }
     }
 
+    /// Chained post-hook on `smhGroomInstance::BuildSimDispatch(groom, out_dispatch)` (`0x1451FC540`):
+    /// while a tracked protagonist is scaled/shifted away from vanilla 1.00x, routes strand hair
+    /// natively through `smh_pose` LBS skinning and clears `groom[+0xAB]` body OBB/capsule colliders
+    /// so long hair drapes directly onto the scaled head, neck, and shoulders instead of resting on
+    /// an invisible vanilla-height back/shoulders. Performs a clean one-shot sim reset on return to 1.00x.
+    unsafe extern "win64" fn hook_smh_build_sim_dispatch(groom: usize, out_dispatch: *mut u8) {
+        let orig = ORIG_SMH_BUILD_SIM_DISPATCH.load(Ordering::Acquire);
+        if orig != 0 {
+            let f: unsafe extern "win64" fn(usize, *mut u8) = core::mem::transmute(orig);
+            f(groom, out_dispatch);
+        }
+        if !HOOK_ENABLED.load(Ordering::Acquire) || !valid_ptr(groom) || !valid_ptr(out_dispatch as usize) {
+            return;
+        }
+        let Some(slot) = find_slot_for_groom(groom) else {
+            return;
+        };
+        if slot_needs_skinned_hair_cloth(slot) {
+            let rigid = HAIR_RIGID_LBS.load(Ordering::Acquire);
+            if rigid {
+                let e8 = out_dispatch.add(0xE8).read();
+                let ea = out_dispatch.add(0xEA).read();
+                out_dispatch.add(0xE8).write(e8 & !0x02);
+                out_dispatch.add(0xEA).write(ea & !0x40);
+                GROOM_NEEDS_RESET[slot].store(true, Ordering::Release);
+            } else if GROOM_NEEDS_RESET[slot].swap(false, Ordering::AcqRel) {
+                let ea = out_dispatch.add(0xEA).read();
+                out_dispatch.add(0xEA).write(ea & !0x40);
+            }
+            // Clear unscaled 1.0x vanilla-height body capsule colliders (`groom[+0xAB]`) while
+            // keeping live GPU `smh_sim` strand physics active by default!
+            let p_ab = (groom as *mut u8).add(0xAB);
+            if p_ab.read() != 0 {
+                p_ab.write(0);
+            }
+            if !SMH_SIM_SKINNED_LOGGED[slot].swap(true, Ordering::AcqRel) {
+                let who = if slot == 0 { "Jason" } else { "Lucia" };
+                let mode = if rigid { "rigid LBS" } else { "live strand physics (colliders cleared)" };
+                viper::log!(
+                    "height: smhGroomInstance::BuildSimDispatch on {who} -> {mode} (groom={groom:#x})"
+                );
+            }
+        } else if GROOM_NEEDS_RESET[slot].swap(false, Ordering::AcqRel) {
+            let ea = out_dispatch.add(0xEA).read();
+            out_dispatch.add(0xEA).write(ea & !0x40);
+        }
+    }
+
+    /// Safely chained pre-hook on `crExpressions::ProcessAll` (`0x14011B580`):
+    /// when a tracked protagonist has active Face Sculptor sliders, additively biases verified
+    /// `FacialTranslation` (`0x364D_3BDB`) DOFs inside `crFrame` (`[frame_proxy + 0x20]`) so
+    /// Rockstar's native `FaceEngine` drives skin-weighted facial joints AND GPU `MorphShape`
+    /// blendshapes on top of live blinking, eye gaze, lip-sync, and intimacy expressions!
+    unsafe extern "win64" fn hook_cr_expr_process_all(
+        exprs: usize,
+        frame_proxy: usize,
+        expr_ctx: usize,
+        scratch: usize,
+        a5: u32,
+        a6: usize,
+    ) {
+        if HOOK_ENABLED.load(Ordering::Acquire) && valid_ptr(frame_proxy) {
+            if let Some(skel) = rd::<usize>(frame_proxy + 0x08).filter(|&p| valid_ptr(p)) {
+                if let Some((_, _, slot, _, _, _)) = match_tracked_for_skel(skel) {
+                    if crate::face_sculpt::is_slot_active(slot) {
+                        if let Some(cr_frame) = rd::<usize>(frame_proxy + 0x20).filter(|&p| valid_ptr(p)) {
+                            if let (Some(dof_values), Some(desc)) = (
+                                rd::<usize>(cr_frame).filter(|&p| valid_ptr(p)),
+                                rd::<usize>(cr_frame + 0x08).filter(|&p| valid_ptr(p)),
+                            ) {
+                                if let (Some(entries_ptr), Some(num_entries)) = (
+                                    rd::<usize>(desc).filter(|&p| valid_ptr(p)),
+                                    rd::<u32>(desc + 0x30),
+                                ) {
+                                    if num_entries > 0 && num_entries <= 16_384 {
+                                        let entries = core::slice::from_raw_parts(
+                                            entries_ptr as *const crate::face_sculpt::CrFrameDofEntry,
+                                            num_entries as usize,
+                                        );
+                                        let vals = crate::face_sculpt::snapshot_slot(slot);
+                                        let deltas = crate::face_sculpt::facial_dof_deltas(&vals);
+                                        // 1. Enable FaceEngine facial-layer weights (`genericcontrol` = 1.0) so
+                                        //    outer-skin FacialTranslation DOFs & GPU MorphShapes evaluate in idle/free roam!
+                                        let mut ctrl_hits = 0u32;
+                                        for &cid in &crate::face_sculpt::FACE_ENABLE_CONTROLS {
+                                            if let Some(e) = crate::face_sculpt::find_crframe_dof(
+                                                entries,
+                                                crate::face_sculpt::TRACK_GENERIC_CONTROL,
+                                                cid,
+                                            ) {
+                                                if e.format == 4 || e.format == 3 {
+                                                    let ptr = (dof_values + usize::from(e.dword_offset) * 4) as *mut f32;
+                                                    ptr.write_unaligned(1.0);
+                                                    ctrl_hits += 1;
+                                                }
+                                            }
+                                        }
+                                        // 2. Additively bias verified FacialTranslation outer-skin DOFs.
+                                        let mut hits = 0u32;
+                                        for &(id, delta) in &deltas {
+                                            if delta.abs() < 1e-4 {
+                                                continue;
+                                            }
+                                            if let Some(e) = crate::face_sculpt::find_crframe_dof(
+                                                entries,
+                                                crate::face_sculpt::TRACK_FACIAL_TRANSLATION,
+                                                id,
+                                            ) {
+                                                if e.format == 4 || e.format == 3 {
+                                                    let ptr = (dof_values + usize::from(e.dword_offset) * 4) as *mut f32;
+                                                    let cur = ptr.read_unaligned();
+                                                    let base_v = if cur.is_finite() { cur } else { 0.0 };
+                                                    ptr.write_unaligned((base_v + delta).clamp(-1.0, 1.0));
+                                                    hits += 1;
+                                                }
+                                            }
+                                        }
+                                        if (hits > 0 || ctrl_hits > 0) && !FACE_EXPR_LOGGED[slot].swap(true, Ordering::AcqRel) {
+                                            let who = if slot == 0 { "Jason" } else { "Lucia" };
+                                            viper::log!(
+                                                "face_sculpt: FaceEngine MorphShape active on {who} (enable_ctrl={ctrl_hits}/2, facial_dofs={hits}, frame_entries={num_entries})"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let orig = ORIG_CR_EXPR_PROCESS_ALL.load(Ordering::Acquire);
+        if orig != 0 {
+            let f: unsafe extern "win64" fn(usize, usize, usize, usize, u32, usize) =
+                core::mem::transmute(orig);
+            f(exprs, frame_proxy, expr_ctx, scratch, a5, a6);
+        }
+    }
+
+    /// Owning-thread hook on `fwAnimDirector::UpdateMotionTree` (`0x144EECDC0`):
+    /// When a protagonist is scaled (`slot_needs_skinned_hair_cloth(slot)`), temporarily zeros ONLY
+    /// `[secmo + 0x18C]` (cloth simulation blend weight -> `0.0` pure scaled LBS skinning) across
+    /// `orig(anim_dir, dt, arg2)` and immediately restores the original weight afterward.
+    /// NEVER mutates `[secmo + 0x1F0]` enable flags or `[secmo + 0x184/+0x188]` LOD teardown
+    /// thresholds (zero chance of triggering the `0x2b988a1 -> 0x4f01d33` cloth teardown crash!).
+    unsafe extern "win64" fn hook_anim_dir_update_motion_probe(anim_dir: usize, dt: f32, arg2: usize) {
+        let orig = ORIG_ANIM_DIR_UPDATE_MOTION.load(Ordering::Acquire);
+        if orig == 0 {
+            return;
+        }
+        let mut saved_weight: Option<(usize, f32)> = None;
+        if HOOK_ENABLED.load(Ordering::Acquire) && valid_ptr(anim_dir) {
+            if let Some(ent) = rd::<usize>(anim_dir).filter(|&p| valid_ptr(p)) {
+                if let Some((slot, mult_x100)) = lookup_tracked_ped(ent) {
+                    if slot_needs_skinned_hair_cloth(slot) {
+                        let base = hooks::game_base();
+                        if base != 0 {
+                            if let Some(comp_type) =
+                                rd::<u8>(base + RVA_SECMO_COMP_TYPE).filter(|&t| t < 22)
+                            {
+                                let slot_base = (comp_type as usize) * 6;
+                                let mut comp_slot = 0x1Eu8;
+                                for k in 0..6 {
+                                    let s = rd::<u8>(anim_dir + 0x18 + slot_base + k).unwrap_or(0x1E);
+                                    if s < 0x1E {
+                                        comp_slot = s;
+                                        break;
+                                    }
+                                }
+                                if comp_slot < 0x1E {
+                                    if let Some(secmo) =
+                                        rd::<usize>(anim_dir + 0xA0 + (comp_slot as usize) * 8)
+                                            .filter(|&p| valid_ptr(p))
+                                    {
+                                        let col_cnt = rd::<u32>(secmo + 0xC4).unwrap_or(0);
+                                        let p_18c = (secmo + 0x18C) as *mut f32;
+                                        let orig_18c = p_18c.read_unaligned();
+                                        if col_cnt > 0 && orig_18c.is_finite() {
+                                            if !SECMO_PROBE_LOGGED[slot].swap(true, Ordering::AcqRel) {
+                                                let lod0 = rd::<f32>(secmo + 0x184).unwrap_or(0.0);
+                                                let lod1 = rd::<f32>(secmo + 0x188).unwrap_or(0.0);
+                                                let flags = rd::<u8>(secmo + 0x1F0).unwrap_or(0);
+                                                let who = if slot == 0 { "Jason" } else { "Lucia" };
+                                                viper::log!(
+                                                    "height: secmo_cloth_weight on {who} (scale={:.2}x, secmo={secmo:#x}, col_cnt={col_cnt}, lod=[{lod0:.2},{lod1:.2}], weight={orig_18c:.3}->0.000, flags=0x{flags:02X})",
+                                                    from_x100(mult_x100),
+                                                );
+                                            }
+                                            p_18c.write_unaligned(0.0f32);
+                                            saved_weight = Some((secmo, orig_18c));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let f: unsafe extern "win64" fn(usize, f32, usize) = core::mem::transmute(orig);
+        f(anim_dir, dt, arg2);
+        if let Some((secmo, orig_18c)) = saved_weight {
+            ((secmo + 0x18C) as *mut f32).write_unaligned(orig_18c);
+        }
+    }
+
     pub fn install() {
         HOOK_ENABLED.store(true, Ordering::Release);
         let m_apply = unsafe {
@@ -2486,9 +3229,33 @@ mod runtime {
                 &ORIG_SMH_UPDATE_BBOX,
             )
         };
+        let m_sim = unsafe {
+            crate::wardrobe_native::detour_or_chain_rva(
+                RVA_SMH_BUILD_SIM_DISPATCH,
+                PROLOGUE_SMH_BUILD_SIM_DISPATCH,
+                hook_smh_build_sim_dispatch as *const () as usize,
+                &ORIG_SMH_BUILD_SIM_DISPATCH,
+            )
+        };
+        let m_expr = unsafe {
+            crate::wardrobe_native::detour_or_chain_rva(
+                RVA_CR_EXPR_PROCESS_ALL,
+                PROLOGUE_CR_EXPR_PROCESS_ALL,
+                hook_cr_expr_process_all as *const () as usize,
+                &ORIG_CR_EXPR_PROCESS_ALL,
+            )
+        };
+        let m_secmo_probe = unsafe {
+            crate::wardrobe_native::detour_or_chain_rva(
+                RVA_ANIM_DIR_UPDATE_MOTION,
+                PROLOGUE_ANIM_DIR_UPDATE_MOTION,
+                hook_anim_dir_update_motion_probe as *const () as usize,
+                &ORIG_ANIM_DIR_UPDATE_MOTION,
+            )
+        };
         viper::log!(
-            "height: hooks ready (ApplyScale={:?}, SetMatrix={:?}, PoseUpdate={:?}, SkelUpdate={:?}, SmhBBox={:?})",
-            m_apply, m_mat, m_pose, m_upd, m_smh
+            "height: hooks ready (ApplyScale={:?}, SetMatrix={:?}, PoseUpdate={:?}, SkelUpdate={:?}, SmhBBox={:?}, SmhSim={:?}, FaceExpr={:?}, SecMoProbe={:?})",
+            m_apply, m_mat, m_pose, m_upd, m_smh, m_sim, m_expr, m_secmo_probe
         );
     }
 
@@ -2694,6 +3461,9 @@ mod runtime {
         my_mult: f32,
         partner_slot: Option<usize>,
         partner_mult: f32,
+        my_speed: f32,
+        partner_speed: f32,
+        anim_lock: Option<AnimTargetLock>,
     ) -> ActiveContact {
         if slot >= 2 || !AUTO_ALIGN_ENABLED.load(Ordering::Acquire) {
             decay_auto_align(slot);
@@ -2712,32 +3482,102 @@ mod runtime {
             ],
             _ => [0; 3],
         };
-        let (Some(a), Some(b)) = (
-            read_ped_anchor_rig(my_ped, Some(slot), my_mult, my_sub),
-            read_ped_anchor_rig(partner_ped, partner_slot, partner_mult, p_sub),
-        ) else {
+        let rig_a = read_ped_anchor_rig(my_ped, Some(slot), my_mult, my_sub);
+        let rig_b = read_ped_anchor_rig(partner_ped, partner_slot, partner_mult, p_sub);
+        let (Some(a), Some(b)) = (rig_a, rig_b) else {
+            static RIG_FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
+            if !RIG_FAIL_LOGGED.swap(true, Ordering::AcqRel) {
+                let who = if slot == 0 { "Jason" } else { "Lucia" };
+                viper::log!(
+                    "height: auto-align rig read failed on {who} (rig_a_ok={}, rig_b_ok={}, my_ped={my_ped:#x}, partner_ped={partner_ped:#x})",
+                    rig_a.is_some(),
+                    rig_b.is_some(),
+                );
+            }
             decay_auto_align(slot);
             return ActiveContact::None;
         };
+        let (root_dist, d_pel, d_oral_to, d_oral_from, d_hand_to, d_hand_from) =
+            contact_pair_distances(&a, &b);
+        let root_mm = (root_dist * 1000.0).clamp(0.0, 99_999.0) as i32;
+        AUTO_ALIGN_ROOT_MM[slot].store(root_mm, Ordering::Release);
+        AUTO_ALIGN_DISTS_MM[slot][0].store((d_pel * 1000.0).clamp(0.0, 99_999.0) as i32, Ordering::Release);
+        AUTO_ALIGN_DISTS_MM[slot][1].store((d_oral_to.min(d_oral_from) * 1000.0).clamp(0.0, 99_999.0) as i32, Ordering::Release);
+        AUTO_ALIGN_DISTS_MM[slot][2].store((d_hand_to.min(d_hand_from) * 1000.0).clamp(0.0, 99_999.0) as i32, Ordering::Release);
+        let paired = is_paired_scene(&a, &b, my_speed, partner_speed);
+        AUTO_ALIGN_SCENE_PAIRED[slot].store(paired, Ordering::Release);
         let mode = AlignContactMode::from_u32(AUTO_ALIGN_MODE.load(Ordering::Acquire));
         let prev = active_auto_contact(slot);
-        let contact = classify_intimacy_contact(&a, &b, mode, prev);
+        let from_anim = paired && mode == AlignContactMode::Auto && anim_lock.is_some();
+        AUTO_ALIGN_FROM_ANIM[slot].store(from_anim, Ordering::Release);
+        let contact = classify_intimacy_contact(&a, &b, mode, prev, my_speed, partner_speed, anim_lock);
         AUTO_ALIGN_ACTIVE_CONTACT[slot].store(contact.as_u32(), Ordering::Release);
+        if contact != prev {
+            let who = if slot == 0 { "Jason" } else { "Lucia" };
+            let src = if from_anim { "ANIM" } else { "GEOM" };
+            viper::log!(
+                "height: intimacy auto-align on {who} [{src}]: {} -> {}",
+                prev.label(),
+                contact.label()
+            );
+        }
         if contact == ActiveContact::None {
+            let gap_w = vec_sub(b.scaled_world(b.pelvis_local), a.scaled_world(a.pelvis_local));
+            let gap_l = a.project_world_to_local(gap_w);
+            for ax in 0..3 {
+                AUTO_ALIGN_GAP_MM[slot][ax].store((gap_l[ax] * 1000.0).clamp(-9999.0, 9999.0) as i32, Ordering::Release);
+            }
             decay_auto_align(slot);
             return ActiveContact::None;
         }
         let delta_w = compute_contact_alignment_world(&a, &b, contact);
         let delta_l = a.project_world_to_local(delta_w);
+        let mut clamped = false;
+        let lim_f = AUTO_ALIGN_MAX_MM as f32;
         for ax in 0..3 {
-            let target_mm = (delta_l[ax] * 1000.0).clamp(-650.0, 650.0) as i32;
+            let raw_mm = (delta_l[ax] * 1000.0).clamp(-9999.0, 9999.0) as i32;
+            AUTO_ALIGN_GAP_MM[slot][ax].store(raw_mm, Ordering::Release);
+            AUTO_ALIGN_TARGET_MM[slot][ax].store(raw_mm, Ordering::Release);
+            if delta_l[ax] * 1000.0 > lim_f || delta_l[ax] * 1000.0 < -lim_f {
+                clamped = true;
+            }
+            let target_mm = raw_mm.clamp(-AUTO_ALIGN_MAX_MM, AUTO_ALIGN_MAX_MM);
             let cur = SLOT_AUTO_ALIGN_MM[slot][ax].load(Ordering::Acquire);
-            // Smooth EMA (~25% per 50 ms tick -> silky ~0.15 s settle, zero snapping).
+            // Smooth EMA (~25% per tick -> silky ~0.15 s settle, zero snapping).
             let next = cur + ((target_mm - cur) / 4);
             let next = if (target_mm - next).abs() <= 2 { target_mm } else { next };
-            SLOT_AUTO_ALIGN_MM[slot][ax].store(next.clamp(-650, 650), Ordering::Release);
+            SLOT_AUTO_ALIGN_MM[slot][ax].store(next.clamp(-AUTO_ALIGN_MAX_MM, AUTO_ALIGN_MAX_MM), Ordering::Release);
         }
+        AUTO_ALIGN_CLAMPED[slot].store(clamped, Ordering::Release);
         contact
+    }
+
+    pub fn poll_bbc_log_text(last_stamp: &mut (u64, u64)) -> Option<String> {
+        poll_rel_log_tail("bbc-mods.log", last_stamp)
+    }
+
+    pub fn poll_hotcofvie_log_text(last_stamp: &mut (u64, u64)) -> Option<String> {
+        poll_rel_log_tail("plugins\\hotcofvie\\hotcofvie.log", last_stamp)
+    }
+
+    fn poll_rel_log_tail(rel_path: &str, last_stamp: &mut (u64, u64)) -> Option<String> {
+        let dir = viper_rt::sys::exe_dir();
+        if dir.is_empty() {
+            return None;
+        }
+        let path = viper_rt::sys::WidePath::join(&[&dir], rel_path);
+        let stamp = viper_rt::sys::file_stamp(&path)?;
+        if stamp == *last_stamp {
+            return None;
+        }
+        *last_stamp = stamp;
+        let bytes = viper_rt::sys::read_file(&path, 2 * 1024 * 1024)?;
+        let tail = if bytes.len() > 16_384 {
+            &bytes[bytes.len() - 16_384..]
+        } else {
+            &bytes[..]
+        };
+        Some(String::from_utf8_lossy(tail).into_owned())
     }
 }
 
@@ -2757,6 +3597,10 @@ mod runtime {
     }
 
     pub fn is_cellphone_active() -> bool {
+        false
+    }
+
+    pub fn is_shop_menu_active() -> bool {
         false
     }
 
@@ -2790,9 +3634,20 @@ mod runtime {
         _my_mult: f32,
         _partner_slot: Option<usize>,
         _partner_mult: f32,
+        _my_speed: f32,
+        _partner_speed: f32,
+        _anim_lock: Option<AnimTargetLock>,
     ) -> ActiveContact {
         decay_auto_align(slot);
         ActiveContact::None
+    }
+
+    pub fn poll_bbc_log_text(_last_stamp: &mut (u64, u64)) -> Option<String> {
+        None
+    }
+
+    pub fn poll_hotcofvie_log_text(_last_stamp: &mut (u64, u64)) -> Option<String> {
+        None
     }
 }
 
@@ -2808,6 +3663,12 @@ pub fn shutdown() {
 /// (including when Appearance Menu is opened from VIper Phone OS!).
 pub fn is_cellphone_active() -> bool {
     runtime::is_cellphone_active()
+}
+
+/// Returns `true` when GTA VI's native `SHOP_MENU` (`0x4CE0_2008`, Safehouse Wardrobe) UIApp is
+/// actively open on screen (false during background safehouse catalog preloads).
+pub fn is_shop_menu_active() -> bool {
+    runtime::is_shop_menu_active()
 }
 
 #[allow(dead_code)]
@@ -2842,8 +3703,33 @@ pub fn update_intimacy_auto_align(
     my_mult: f32,
     partner_slot: Option<usize>,
     partner_mult: f32,
+    my_speed: f32,
+    partner_speed: f32,
+    anim_lock: Option<AnimTargetLock>,
 ) -> ActiveContact {
-    runtime::update_intimacy_auto_align(slot, my_ped, partner_ped, my_mult, partner_slot, partner_mult)
+    runtime::update_intimacy_auto_align(
+        slot,
+        my_ped,
+        partner_ped,
+        my_mult,
+        partner_slot,
+        partner_mult,
+        my_speed,
+        partner_speed,
+        anim_lock,
+    )
+}
+
+/// Checks `bbc-mods.log` in the game root; returns `Some(text)` ONLY when `(mtime, size)` changed
+/// since `last_stamp` (O(1) zero-read no-op when unchanged!).
+pub fn poll_bbc_log_text(last_stamp: &mut (u64, u64)) -> Option<String> {
+    runtime::poll_bbc_log_text(last_stamp)
+}
+
+/// Checks `plugins/hotcofvie/hotcofvie.log` in the game root; returns `Some(text)` ONLY when
+/// `(mtime, size)` changed since `last_stamp` (O(1) zero-read no-op when absent or unchanged!).
+pub fn poll_hotcofvie_log_text(last_stamp: &mut (u64, u64)) -> Option<String> {
+    runtime::poll_hotcofvie_log_text(last_stamp)
 }
 
 #[allow(dead_code)]
@@ -3142,18 +4028,39 @@ mod tests {
             r_hand_local: r_hand,
         };
 
-        // 1. Casual side-by-side standing (1.2 m apart): must stay Idle (`ActiveContact::None`)!
+        // 1. Casual side-by-side standing (1.2 m apart) AND shoulder-to-shoulder free roam (0.85 m
+        //    apart with hanging hands ~0.60 m from partner pelvis): MUST stay Idle (`ActiveContact::None`)
+        //    in BOTH Auto and forced modes!
         let a_idle = base_rig([0.0, 0.0, 10.0], 0.60, [0.0, 0.0, 0.65], [0.25, 0.10, 0.0]);
         let b_idle = base_rig([1.2, 0.0, 10.0], 1.00, [0.0, 0.0, 0.65], [0.25, 0.10, 0.0]);
         assert_eq!(
-            classify_intimacy_contact(&a_idle, &b_idle, AlignContactMode::Auto, ActiveContact::None),
+            classify_intimacy_contact(&a_idle, &b_idle, AlignContactMode::Auto, ActiveContact::None, 0.0, 0.0, None),
+            ActiveContact::None
+        );
+        let a_close_roam = base_rig([0.0, 0.0, 10.0], 0.86, [0.0, 0.0, 0.65], [0.28, 0.05, 0.0]);
+        let b_close_roam = base_rig([0.85, 0.0, 10.0], 1.00, [0.0, 0.0, 0.65], [-0.28, 0.05, 0.0]);
+        assert_eq!(
+            classify_intimacy_contact(&a_close_roam, &b_close_roam, AlignContactMode::Auto, ActiveContact::None, 0.0, 0.0, None),
+            ActiveContact::None
+        );
+        assert_eq!(
+            classify_intimacy_contact(&a_close_roam, &b_close_roam, AlignContactMode::Pelvis, ActiveContact::None, 0.0, 0.0, None),
+            ActiveContact::None
+        );
+
+        // 1b. Walking past each other (speed > 0.12 m/s): MUST stay Idle even if roots briefly pass close!
+        let a_walk = base_rig([0.0, 0.0, 10.0], 0.86, [0.0, 0.0, 0.65], [0.25, 0.10, 0.0]);
+        let b_walk = base_rig([0.45, 0.0, 10.0], 1.00, [0.0, 0.0, 0.65], [-0.25, 0.10, 0.0]);
+        assert_eq!(
+            classify_intimacy_contact(&a_walk, &b_walk, AlignContactMode::Auto, ActiveContact::None, 1.4, 0.0, None),
             ActiveContact::None
         );
 
         // 2. Pelvis <-> Pelvis pose (pelvises 0.25 m apart): lifts 0.60x Lucia by +0.394 m to meet 1.00x partner!
-        let a_pel = base_rig([0.0, 0.0, 10.0], 0.60, [0.0, 0.0, 0.65], [0.25, 0.10, 0.0]);
+        //    Even if a hand rests closer (0.18 m) on partner's hip/waist, Pelvis <-> Pelvis MUST win!
+        let a_pel = base_rig([0.0, 0.0, 10.0], 0.60, [0.0, 0.0, 0.65], [0.0, 0.18, 0.0]);
         let b_pel = base_rig([0.0, 0.25, 10.0], 1.00, [0.0, 0.0, 0.65], [0.25, 0.10, 0.0]);
-        let c_pel = classify_intimacy_contact(&a_pel, &b_pel, AlignContactMode::Auto, ActiveContact::None);
+        let c_pel = classify_intimacy_contact(&a_pel, &b_pel, AlignContactMode::Auto, ActiveContact::None, 0.0, 0.0, None);
         assert_eq!(c_pel, ActiveContact::PelvisToPelvis);
         let d_pel = compute_contact_alignment_world(&a_pel, &b_pel, c_pel);
         assert!(d_pel[2] > 0.35 && d_pel[2] < 0.45, "expected ~+0.394 m lift, got {:?}", d_pel);
@@ -3161,7 +4068,7 @@ mod tests {
         // 3. Oral pose (Lucia kneeling so her Head is at partner's Pelvis height while her Pelvis is lower/back):
         let a_oral = base_rig([0.0, -0.45, 9.65], 0.60, [0.0, 0.35, 0.35], [0.25, 0.20, 0.0]);
         let b_oral = base_rig([0.0, 0.0, 10.0], 1.00, [0.0, 0.0, 0.65], [0.25, 0.10, 0.0]);
-        let c_oral = classify_intimacy_contact(&a_oral, &b_oral, AlignContactMode::Auto, ActiveContact::None);
+        let c_oral = classify_intimacy_contact(&a_oral, &b_oral, AlignContactMode::Auto, ActiveContact::None, 0.0, 0.0, None);
         assert_eq!(c_oral, ActiveContact::OralToPartner);
         let d_oral = compute_contact_alignment_world(&a_oral, &b_oral, c_oral);
         // Verify adding d_oral onto a_oral's scaled head restores the exact vanilla Head-to-Pelvis offset!
@@ -3172,8 +4079,36 @@ mod tests {
         // 4. Hand -> Pelvis pose (Lucia's right hand reaches partner's pelvis while pelvises/heads are 0.70 m apart):
         let a_hand = base_rig([0.0, -0.70, 10.0], 0.60, [0.0, 0.0, 0.65], [0.0, 0.58, 0.0]);
         let b_hand = base_rig([0.0, 0.0, 10.0], 1.00, [0.0, 0.0, 0.65], [0.25, 0.10, 0.0]);
-        let c_hand = classify_intimacy_contact(&a_hand, &b_hand, AlignContactMode::Auto, ActiveContact::None);
+        let c_hand = classify_intimacy_contact(&a_hand, &b_hand, AlignContactMode::Auto, ActiveContact::None, 0.0, 0.0, None);
         assert_eq!(c_hand, ActiveContact::HandToPartner);
+
+        // 4b. Animation-name lock is NON-OVERRIDABLE in Auto mode!
+        //     Even when pelvises are 0.25 m apart (closest by geometry), an Oral animation lock
+        //     strictly forces OralToPartner; and even when hands/heads are close, a Pelvis lock strictly forces Pelvis!
+        assert_eq!(
+            classify_intimacy_contact(
+                &a_pel,
+                &b_pel,
+                AlignContactMode::Auto,
+                ActiveContact::PelvisToPelvis,
+                0.0,
+                0.0,
+                Some(AnimTargetLock::OralToPartner)
+            ),
+            ActiveContact::OralToPartner
+        );
+        assert_eq!(
+            classify_intimacy_contact(
+                &a_oral,
+                &b_oral,
+                AlignContactMode::Auto,
+                ActiveContact::OralToPartner,
+                0.0,
+                0.0,
+                Some(AnimTargetLock::Pelvis)
+            ),
+            ActiveContact::PelvisToPelvis
+        );
 
         // 5. Auto-align stacks cleanly with manual fine-tune offset!
         reset_align(1);
@@ -3183,5 +4118,91 @@ mod tests {
         assert_eq!(combined_align_mm(1), [0, 0, 370]);
         reset_align(1);
         clear_auto_align(1);
+    }
+
+    #[test]
+    fn scaled_hair_and_cloth_skinned_mode_gates_cleanly() {
+        // Vanilla 1.00x with no shift stays on stock GPU hair & cloth physics.
+        assert!(!should_use_skinned_hair_cloth(100, 100, false, [0, 0, 0]));
+        // Scaled down (0.86x) or scaled up (1.25x) routes hair & cloth through scaled LBS skinning.
+        assert!(should_use_skinned_hair_cloth(86, 100, false, [0, 0, -151]));
+        assert!(should_use_skinned_hair_cloth(125, 100, false, [0, 0, 185]));
+        // Custom head scale or manual/auto alignment shift also routes cleanly through LBS skinning.
+        assert!(should_use_skinned_hair_cloth(100, 130, false, [0, 0, 0]));
+        assert!(should_use_skinned_hair_cloth(100, 100, false, [0, -40, 20]));
+        // Yielding to external intimacy mod disables our override cleanly.
+        assert!(!should_use_skinned_hair_cloth(86, 100, true, [0, 0, -151]));
+    }
+
+    #[test]
+    fn bbc_log_and_anim_name_classification_locks_targets() {
+        // Explicit oral_role locks direction cleanly per actor gender.
+        assert_eq!(
+            classify_anim_name("Bed Edge Oral", Some("FemaleToMale"), false),
+            Some(AnimTargetLock::OralToPartner)
+        );
+        assert_eq!(
+            classify_anim_name("Bed Edge Oral", Some("FemaleToMale"), true),
+            Some(AnimTargetLock::OralFromPartner)
+        );
+        assert_eq!(
+            classify_anim_name("Dominant Facesitting", Some("MaleToFemale"), false),
+            Some(AnimTargetLock::OralFromPartner)
+        );
+        assert_eq!(
+            classify_anim_name("Dominant 69", Some("Mutual69"), false),
+            Some(AnimTargetLock::OralAuto)
+        );
+        // Penetration stages lock strictly to Pelvis (non-overridable by hands on hips!).
+        assert_eq!(
+            classify_anim_name("Bed Edge Penetration", Some("None"), false),
+            Some(AnimTargetLock::Pelvis)
+        );
+        assert_eq!(
+            classify_anim_name("Femdom Cowgirl Kiss", Some("None"), false),
+            Some(AnimTargetLock::Pelvis)
+        );
+        // Hand/fingering stages lock to HandAuto, while "Cunnilingus & Fingering" prefers Oral.
+        assert_eq!(
+            classify_anim_name("Deep Vaginal Fingering", Some("None"), false),
+            Some(AnimTargetLock::HandAuto)
+        );
+        assert_eq!(
+            classify_anim_name("Cunnilingus & Fingering", Some("MaleToFemale"), false),
+            Some(AnimTargetLock::OralFromPartner)
+        );
+        // Generic foreplay returns None so geometry fallback handles it.
+        assert_eq!(classify_anim_name("Bed Edge Foreplay", Some("None"), false), None);
+
+        // Log tail parsing picks the latest stage and clears immediately on scene STOPPED.
+        let active_log = "\
+2026-12-15T20:16:06Z INFO intimacy: scene STARTED — pack='Lucia', stage='Facesitting Head Control', outfit=Auto\n\
+2026-12-15T20:17:14Z INFO intimacy: switched to stage #1 'Bed Edge Oral' (speed=1.00x, mouth_open=1.00, oral_role=FemaleToMale)\n";
+        let hint = parse_bbc_log_tail(active_log, false).expect("active stage");
+        assert_eq!(hint.stage_name, "Bed Edge Oral");
+        assert_eq!(hint.lock, Some(AnimTargetLock::OralToPartner));
+
+        let stopped_log = format!("{active_log}2026-12-15T20:17:59Z INFO intimacy: scene STOPPED (user exit)\n");
+        assert!(parse_bbc_log_tail(&stopped_log, false).is_none());
+
+        // Hot CofVIe log parsing + CamelCase scene classification.
+        let hc_log = "\
+[12.345] hotcoffee: BlowjobKneeling started\n\
+[25.678] hotcoffee: swapped to EdgeBlowjob\n";
+        let hc_oral = parse_hotcofvie_log_tail(hc_log, false).expect("active Hot CofVIe oral");
+        assert_eq!(hc_oral.stage_name, "EdgeBlowjob");
+        assert_eq!(hc_oral.lock, Some(AnimTargetLock::OralToPartner));
+
+        let hc_hand = parse_hotcofvie_log_tail("[30.0] hotcoffee: CarHand started\n", false).unwrap();
+        assert_eq!(hc_hand.lock, Some(AnimTargetLock::HandAuto));
+
+        let hc_pel = parse_hotcofvie_log_tail("[31.0] hotcoffee: swapped to BentOverTable\n", false).unwrap();
+        assert_eq!(hc_pel.lock, Some(AnimTargetLock::Pelvis));
+
+        let hc_car_lap = parse_hotcofvie_log_tail("[32.0] hotcoffee: CarLapRide started\n", false).unwrap();
+        assert_eq!(hc_car_lap.lock, Some(AnimTargetLock::Pelvis));
+
+        let hc_end = format!("{hc_log}[40.0] hotcoffee: ended\n");
+        assert!(parse_hotcofvie_log_tail(&hc_end, false).is_none());
     }
 }

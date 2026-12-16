@@ -463,6 +463,103 @@ pub fn extra_lip_delta(extra_k: usize, vals: &[f32; NUM_FACE_CHANNELS]) -> BoneS
     }
 }
 
+/// Verified `crFrame` track type hashes (`joaat("facialtranslation")` & `joaat("genericcontrol")`).
+pub const TRACK_FACIAL_TRANSLATION: u32 = 0x364D_3BDB;
+pub const TRACK_GENERIC_CONTROL: u32 = 0x2DEE_FADD;
+/// Verified `FaceEngine` facial-layer enable weights (`genericcontrol` = 1.0 in every `anim.rpf` facial clip).
+/// Without setting these to `1.0` during idle/free-roam, Rockstar's `FaceEngine` ignores all `FacialTranslation` DOFs!
+pub const FACE_ENABLE_CONTROLS: [u32; 2] = [0xFA01_9324, 0x37FA_9CFD];
+/// Verified `FacialTranslation` Vec2 jaw control (`format == 3`: `[x, y]`).
+pub const DOF_JAW_VEC2: u32 = 0xFFA7_2C3E;
+
+/// Verified `crFrameData` 12-byte DOF table entry (`0x1401CFE60` `crFrame::FindDof`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CrFrameDofEntry {
+    pub id_hash: u32,
+    pub track_type: u32,
+    pub format: u8,
+    pub pad: u8,
+    pub dword_offset: u16,
+}
+
+/// Binary search matching `crFrame::FindDof` (`0x1401CFE60`), sorted by `(track_type, id_hash)`.
+#[inline]
+pub fn find_crframe_dof(
+    entries: &[CrFrameDofEntry],
+    track_type: u32,
+    id_hash: u32,
+) -> Option<CrFrameDofEntry> {
+    let key = (u64::from(track_type) << 32) | u64::from(id_hash);
+    let mut lo = 0usize;
+    let mut hi = entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let e = entries[mid];
+        let ek = (u64::from(e.track_type) << 32) | u64::from(e.id_hash);
+        if ek < key {
+            lo = mid + 1;
+        } else if ek > key {
+            hi = mid;
+        } else {
+            return Some(e);
+        }
+    }
+    None
+}
+
+/// Computes additive `FaceEngine` `FacialTranslation` (`0x364D_3BDB`) GPU `MorphShape` &
+/// skin-weighted facial joint biases from the 10 Face Sculptor sliders.
+///
+/// Applied **additively** (`(cur + delta).clamp(-1.0, 1.0)`) into `crFrame` right before
+/// `crExpressions::ProcessAll` (`0x0011_B580`), so live blinking, eye gaze, lip-sync dialogue,
+/// and intimacy facial animations keep working naturally on top of the sculpted face!
+pub fn facial_dof_deltas(vals: &[f32; NUM_FACE_CHANNELS]) -> [(u32, f32); 18] {
+    let cheek = vals[IDX_CHEEKBONES];
+    let eye_s = vals[IDX_EYE_SIZE];
+    let brow = vals[IDX_BROW_HEIGHT];
+    let lip_f = vals[IDX_LIP_FULLNESS];
+    let mouth_w = vals[IDX_MOUTH_WIDTH];
+
+    let lid_open = (eye_s * 0.42).clamp(-0.55, 0.55);
+    let eye_sq = if eye_s < 0.0 { (-eye_s * 0.45).clamp(0.0, 0.55) } else { 0.0 };
+    let brow_up = (brow * 0.70).clamp(-0.75, 0.75);
+    let brow_furrow = if brow < 0.0 { (-brow * 0.50).clamp(0.0, 0.55) } else { 0.0 };
+    let cheek_lift = (cheek * 0.65).clamp(-0.65, 0.70);
+    let lip_push = (lip_f * 0.60).clamp(-0.55, 0.65);
+    let lip_funnel = (lip_f * 0.45).clamp(-0.40, 0.50);
+    let mouth_stretch = (mouth_w * 0.65).clamp(-0.65, 0.65);
+
+    [
+        // Upper eyelid aperture (Eye Size)
+        (0x3CAA_0E93, lid_open),
+        (0xA2DB_6D0A, lid_open),
+        // Lower eyelid squint (smaller Eye Size)
+        (0x91D2_9CB2, eye_sq),
+        (0x9DEF_BF9B, eye_sq),
+        // Inner brow raise / dip (Brow Height & Arch)
+        (0x0F6B_4EC1, brow_up),
+        (0x5992_383A, brow_up),
+        // Brow furrow (intense low brows)
+        (0x1EE0_5830, brow_furrow),
+        (0x1F12_B8C4, brow_furrow),
+        // Cheek lift / fullness (Cheekbones)
+        (0xD280_E051, cheek_lift),
+        (0xD94D_3CAD, cheek_lift),
+        // 4-quadrant lip protrusion (Lip Fullness)
+        (0x2D4D_B96C, lip_push),
+        (0x7B67_F060, lip_push),
+        (0xFAD2_D740, lip_push),
+        (0xFE27_E5DD, lip_push),
+        // Upper/lower lip funnel rounding (Lip Fullness)
+        (0xEC20_33EF, lip_funnel),
+        (0x8004_659D, lip_funnel),
+        // Mouth corner stretch L/R (Mouth Width)
+        (0xD7BE_E4C8, mouth_stretch),
+        (0xDC52_15F2, mouth_stretch),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +610,32 @@ mod tests {
         assert!(f.is_vanilla());
         publish_slot(1, &f);
         assert!(!is_slot_active(1));
+    }
+
+    #[test]
+    fn facial_dof_deltas_and_crframe_lookup_are_bounded_and_vanilla_zero() {
+        assert_eq!(core::mem::size_of::<CrFrameDofEntry>(), 12);
+        let zeros = [0.0; NUM_FACE_CHANNELS];
+        for &(_, d) in &facial_dof_deltas(&zeros) {
+            assert_eq!(d, 0.0);
+        }
+        let mut vals = [0.0; NUM_FACE_CHANNELS];
+        vals[IDX_CHEEKBONES] = 1.0;
+        vals[IDX_LIP_FULLNESS] = 1.0;
+        vals[IDX_MOUTH_WIDTH] = -1.0;
+        vals[IDX_BROW_HEIGHT] = 0.8;
+        let deltas = facial_dof_deltas(&vals);
+        assert!(deltas.iter().all(|&(_, v)| v.is_finite() && (-0.80..=0.80).contains(&v)));
+        assert!(deltas.iter().any(|&(id, v)| id == 0xD280_E051 && v > 0.50));
+        assert!(deltas.iter().any(|&(id, v)| id == 0x2D4D_B96C && v > 0.45));
+        assert!(deltas.iter().any(|&(id, v)| id == 0xD7BE_E4C8 && v < -0.50));
+
+        let mut table = [
+            CrFrameDofEntry { id_hash: 0xD280_E051, track_type: TRACK_FACIAL_TRANSLATION, format: 4, pad: 0, dword_offset: 12 },
+            CrFrameDofEntry { id_hash: 0x2D4D_B96C, track_type: TRACK_FACIAL_TRANSLATION, format: 4, pad: 0, dword_offset: 24 },
+        ];
+        table.sort_by_key(|e| (u64::from(e.track_type) << 32) | u64::from(e.id_hash));
+        assert_eq!(find_crframe_dof(&table, TRACK_FACIAL_TRANSLATION, 0xD280_E051).unwrap().dword_offset, 12);
+        assert!(find_crframe_dof(&table, TRACK_FACIAL_TRANSLATION, 0x1111_2222).is_none());
     }
 }

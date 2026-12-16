@@ -17,6 +17,7 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// Persisted slider & compatibility settings file under `mods/viper_appearance_menu/`.
@@ -611,23 +612,28 @@ pub fn channel_index(id: &str) -> Option<usize> {
     CHANNELS.iter().position(|c| c.id.eq_ignore_ascii_case(id))
 }
 
-/// Built-in CBBE-compatible Body Slider starter preset.
+/// Built-in CBBE/HIMBO-compatible Body Slider starter preset.
 #[derive(Clone, Copy, Debug)]
 pub struct StarterPreset {
     #[allow(dead_code)]
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
+    pub is_male: bool,
     pub uncapped: bool,
+    pub normal_tier: NormalTier,
     pub values: &'static [(&'static str, f32)],
 }
 
 pub const STARTER_PRESETS: &[StarterPreset] = &[
+    // --- 7 Female Presets (Lucia / Mandy / Vicki) ---
     StarterPreset {
         id: "cbbe_curvy_hourglass",
         name: "CBBE Curvy Hourglass",
         description: "Classic CBBE silhouette: fuller bust, snatched waist, wide hips & lifted glutes inside GTA VI's clean rig envelope.",
+        is_male: false,
         uncapped: false,
+        normal_tier: NormalTier::Smooth,
         values: &[
             ("gcbreasts", 0.85),
             ("gcplasticbreasts", 0.25),
@@ -649,7 +655,9 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
         id: "fit_athletic_sixpack",
         name: "Fit Athletic Six-Pack",
         description: "Toned athletic physique with defined abs, lifted glutes, lean waist, and sculpted arms/legs.",
+        is_male: false,
         uncapped: false,
+        normal_tier: NormalTier::SixPackAbs,
         values: &[
             ("gcbreasts", 0.45),
             ("gcbreastheight", 0.40),
@@ -672,7 +680,9 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
         id: "bombshell_voluptuous",
         name: "Bombshell Voluptuous (Uncapped)",
         description: "Ultra-curvy bombshell proportions pushing GTA VI's extended rig range cleanly without pelvis-shelf distortion.",
+        is_male: false,
         uncapped: true,
+        normal_tier: NormalTier::Smooth,
         values: &[
             ("gcbreasts", 1.10),
             ("gcplasticbreasts", 0.40),
@@ -693,7 +703,9 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
         id: "slim_petite",
         name: "Slim Petite",
         description: "Slender, petite frame with light curves and a narrow waist.",
+        is_male: false,
         uncapped: false,
+        normal_tier: NormalTier::Smooth,
         values: &[
             ("gcbreasts", 0.15),
             ("gcbreastheight", 0.35),
@@ -710,7 +722,9 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
         id: "thick_soft_curves",
         name: "Thick & Soft Curves (Uncapped)",
         description: "Full-figured curvy preset using GTA VI's heavy body channels cleanly.",
+        is_male: false,
         uncapped: true,
+        normal_tier: NormalTier::Heavy,
         values: &[
             ("gcbreasts", 1.05),
             ("gcweightchest", 0.80),
@@ -730,7 +744,9 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
         id: "fit_fantasy_v3",
         name: "Fit Fantasy Body v3 (CBBE 3BBB)",
         description: "Calibrated from the CBBE 3BBB Fit Fantasy Body v3 curve envelope.",
+        is_male: false,
         uncapped: false,
+        normal_tier: NormalTier::Smooth,
         values: &[
             ("gcbreastheight", 0.20),
             ("gcbreasts", 0.75),
@@ -755,14 +771,59 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
         ],
     },
     StarterPreset {
-        id: "athletic_male",
-        name: "Athletic Muscular (Jason)",
-        description: "Broad-shouldered athletic build with defined chest, abs, arms, and back.",
+        id: "vicky_custom",
+        name: "Vicky Custom Glamour",
+        description: "Sculpted athletic-glamour silhouette with lifted bust, taut waist, and firm rounded hips.",
+        is_male: false,
         uncapped: false,
+        normal_tier: NormalTier::Athletic,
+        values: &[
+            ("gcbreasts", 0.70),
+            ("gcplasticbreasts", 0.35),
+            ("gcbreastheight", 0.30),
+            ("gccleavage", 0.50),
+            ("gcbutt", 0.15),
+            ("gcmusclebutt", 0.80),
+            ("gcweightbutt", 0.35),
+            ("gchipwidth", 0.65),
+            ("gcweighthip", 0.45),
+            ("gcweightthigh", 0.40),
+            ("gcweightbelly", -0.55),
+            ("gcmusclebelly", 0.50),
+        ],
+    },
+    // --- 5 Male Presets (Jason) ---
+    StarterPreset {
+        id: "jason_lean_runner",
+        name: "Jason Lean Runner",
+        description: "Lean, wiry athletic male build with low body fat and crisp muscle definition.",
+        is_male: true,
+        uncapped: false,
+        normal_tier: NormalTier::Athletic,
+        values: &[
+            ("gcmusclechest", 0.45),
+            ("gcmusclebelly", 0.65),
+            ("gcmuscleshoulder", 0.45),
+            ("gcmuscleback", 0.50),
+            ("gcmuscleupperarm", 0.40),
+            ("gcmusclebiceps", 0.45),
+            ("gcmusclethigh", 0.55),
+            ("gcmusclecalf", 0.60),
+            ("gcweightbelly", -0.60),
+            ("gcweightmuffin", -0.55),
+        ],
+    },
+    StarterPreset {
+        id: "jason_shredded_athletic",
+        name: "Jason Shredded Athletic",
+        description: "Broad-shouldered shredded build with sculpted chest, six-pack abs, arms, and back.",
+        is_male: true,
+        uncapped: false,
+        normal_tier: NormalTier::SixPackAbs,
         values: &[
             ("gcmusclechest", 0.85),
-            ("gcmusclebelly", 0.85),
-            ("gcmusclemuffin", 0.75),
+            ("gcmusclebelly", 0.90),
+            ("gcmusclemuffin", 0.80),
             ("gcmuscleshoulder", 0.85),
             ("gcmuscleback", 0.80),
             ("gcmuscleupperarm", 0.80),
@@ -773,8 +834,75 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
             ("gcmusclecalf", 0.60),
             ("gcmuscleneck", 0.55),
             ("gcweightshoulder", 0.35),
-            ("gcweightbelly", -0.45),
-            ("gcweightmuffin", -0.40),
+            ("gcweightbelly", -0.50),
+            ("gcweightmuffin", -0.45),
+        ],
+    },
+    StarterPreset {
+        id: "jason_muscular_bulk",
+        name: "Jason Muscular Bulk (Uncapped)",
+        description: "Heavyweight bodybuilder frame pushing upper-body mass, delts, traps, and quads.",
+        is_male: true,
+        uncapped: true,
+        normal_tier: NormalTier::SixPackAbs,
+        values: &[
+            ("gcmusclechest", 1.25),
+            ("gcmusclebelly", 0.85),
+            ("gcmuscleshoulder", 1.25),
+            ("gcmuscleback", 1.20),
+            ("gcmuscleupperarm", 1.20),
+            ("gcmusclebiceps", 1.25),
+            ("gcmuscletriceps", 1.20),
+            ("gcmuscleforearm", 0.95),
+            ("gcmusclethigh", 1.05),
+            ("gcmusclecalf", 0.90),
+            ("gcmuscleneck", 0.95),
+            ("gcweightchest", 0.50),
+            ("gcweightshoulder", 0.65),
+            ("gcweightbelly", -0.20),
+        ],
+    },
+    StarterPreset {
+        id: "jason_heavy_brawler",
+        name: "Jason Heavy Brawler (Uncapped)",
+        description: "Thick strongman / brawler physique combining heavy mass with raw power.",
+        is_male: true,
+        uncapped: true,
+        normal_tier: NormalTier::Heavy,
+        values: &[
+            ("gcmusclechest", 0.80),
+            ("gcmuscleshoulder", 0.90),
+            ("gcmuscleback", 0.90),
+            ("gcmuscleupperarm", 0.95),
+            ("gcmuscleneck", 0.85),
+            ("gcweightchest", 0.85),
+            ("gcweightbelly", 0.80),
+            ("gcweightmuffin", 0.75),
+            ("gcweightshoulder", 0.75),
+            ("gcweightback", 0.80),
+            ("gcweightupperarm", 0.75),
+            ("gcweightthigh", 0.75),
+        ],
+    },
+    StarterPreset {
+        id: "jason_hung_alpha",
+        name: "Jason Hung Alpha (Uncapped)",
+        description: "Tall-framed athletic alpha physique with broad shoulders, tight core, and strong lower body.",
+        is_male: true,
+        uncapped: true,
+        normal_tier: NormalTier::Athletic,
+        values: &[
+            ("gcmusclechest", 0.95),
+            ("gcmusclebelly", 0.80),
+            ("gcmuscleshoulder", 0.95),
+            ("gcmuscleback", 0.90),
+            ("gcmuscleupperarm", 0.90),
+            ("gcmusclebiceps", 0.95),
+            ("gcmusclethigh", 0.85),
+            ("gcmusclebutt", 0.75),
+            ("gcmuscleneck", 0.70),
+            ("gcweightbelly", -0.40),
+            ("gcweightmuffin", -0.35),
         ],
     },
 ];
@@ -845,11 +973,304 @@ pub fn is_cbbe_protected_kind(kind_hash: u32, is_body_shape: bool) -> bool {
     is_body_shape || CBBE_PROTECTED_KINDS.contains(&kind_hash)
 }
 
+/// Native GTA VI `0x31266ed5` skin normal / cavity-map tier (works on Lucia, Jason, Mandy, and Vicky).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NormalTier {
+    /// Automatically derives Smooth / Athletic / Six-Pack Abs / Heavy from the character's muscle & weight sliders.
+    #[default]
+    Auto,
+    /// Smooth default skin normal & cavity maps.
+    Smooth,
+    /// Toned athletic definition normal & cavity maps.
+    Athletic,
+    /// Shredded six-pack abs / max-muscle normal & cavity maps.
+    SixPackAbs,
+    /// Softer / fuller heavy bodytype normal & cavity maps.
+    Heavy,
+}
+
+impl NormalTier {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Smooth,
+            Self::Smooth => Self::Athletic,
+            Self::Athletic => Self::SixPackAbs,
+            Self::SixPackAbs => Self::Heavy,
+            Self::Heavy => Self::Auto,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Smooth => "smooth",
+            Self::Athletic => "athletic",
+            Self::SixPackAbs => "sixpack",
+            Self::Heavy => "heavy",
+        }
+    }
+
+    pub fn parse_key(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "smooth" | "default" | "stock" => Some(Self::Smooth),
+            "athletic" | "fit" | "toned" => Some(Self::Athletic),
+            "sixpack" | "six_pack" | "sixpackabs" | "six_pack_abs" | "max_muscle" | "shredded" => {
+                Some(Self::SixPackAbs)
+            }
+            "heavy" | "thick" | "soft" => Some(Self::Heavy),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (from sliders)",
+            Self::Smooth => "Smooth",
+            Self::Athletic => "Athletic",
+            Self::SixPackAbs => "Six-Pack Abs",
+            Self::Heavy => "Heavy",
+        }
+    }
+
+    pub fn as_concrete_u32(self) -> u32 {
+        match self {
+            Self::Auto | Self::Smooth => 0,
+            Self::Athletic => 1,
+            Self::SixPackAbs => 2,
+            Self::Heavy => 3,
+        }
+    }
+}
+
+/// Standalone VICBBE `.json` or BodySlide `.xml` body preset loaded from disk (`cbbe_presets/` or `body_studio/presets/`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VicbbePreset {
+    pub name: String,
+    pub is_male: bool,
+    pub uncapped: bool,
+    pub normal_tier: NormalTier,
+    pub morphs: Vec<(String, f32)>,
+}
+
+/// Serializes `lead` into a standard VICBBE `schema_version: 1` `.json` preset file.
+pub fn serialize_vicbbe_json(
+    name: &str,
+    is_male: bool,
+    uncapped: bool,
+    lead: &CharacterSliders,
+) -> String {
+    let gender = if is_male { "male" } else { "female" };
+    let clean_name = name.replace('"', "'");
+    let mut out = format!(
+        "{{\n  \"schema_version\": 1,\n  \"name\": \"{clean_name}\",\n  \"author\": \"Appearance Menu\",\n  \"gender\": \"{gender}\",\n  \"uncapped\": {},\n  \"normal_tier\": \"{}\",\n  \"morphs\": {{\n",
+        if uncapped { "true" } else { "false" },
+        lead.normal_tier.as_key(),
+    );
+    let mut first = true;
+    for (k, v) in &lead.values {
+        if v.is_finite() && v.abs() >= 0.005 {
+            if !first {
+                out.push_str(",\n");
+            }
+            first = false;
+            out.push_str(&format!("    \"{k}\": {v:.2}"));
+        }
+    }
+    out.push_str("\n  }\n}\n");
+    out
+}
+
+/// Parses a standalone VICBBE `.json` preset (`schema_version: 1`) without external JSON crates.
+pub fn parse_vicbbe_json(text: &str, fallback_name: &str) -> Option<VicbbePreset> {
+    let mut name = fallback_name.to_string();
+    let mut is_male = false;
+    let mut uncapped = false;
+    let mut normal_tier = NormalTier::Auto;
+    let mut morphs: Vec<(String, f32)> = Vec::new();
+
+    if let Some(v) = json_string_field(text, "name") {
+        if !v.trim().is_empty() {
+            name = v;
+        }
+    }
+    if let Some(g) = json_string_field(text, "gender") {
+        is_male = g.eq_ignore_ascii_case("male") || g.eq_ignore_ascii_case("m");
+    }
+    if let Some(u) = json_bool_field(text, "uncapped") {
+        uncapped = u;
+    }
+    if let Some(t) = json_string_field(text, "normal_tier").and_then(|s| NormalTier::parse_key(&s)) {
+        normal_tier = t;
+    }
+
+    // Locate `"morphs": { ... }` block and extract all recognized `gc*` channel floats.
+    if let Some(m_pos) = text.find("\"morphs\"") {
+        let rest = &text[m_pos + 8..];
+        if let Some(open) = rest.find('{') {
+            let inner = &rest[open + 1..];
+            if let Some(close) = inner.find('}') {
+                for entry in inner[..close].split(',') {
+                    let Some((raw_k, raw_v)) = entry.split_once(':') else { continue };
+                    let key = raw_k.trim().trim_matches('"').to_ascii_lowercase();
+                    if channel_index(&key).is_none() {
+                        continue;
+                    }
+                    if let Ok(val) = raw_v.trim().parse::<f32>() {
+                        if val.is_finite() {
+                            morphs.push((key, val.clamp(-3.0, 3.0)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let has_morphs_block = text.contains("\"morphs\"");
+    if morphs.is_empty() && normal_tier == NormalTier::Auto && !has_morphs_block {
+        return None;
+    }
+    Some(VicbbePreset { name, is_male, uncapped, normal_tier, morphs })
+}
+
+fn json_string_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = text.find(&needle)?;
+    let rest = &text[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let stripped = after.strip_prefix('"')?;
+    let end = stripped.find('"')?;
+    Some(stripped[..end].to_string())
+}
+
+fn json_bool_field(text: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let pos = text.find(&needle)?;
+    let rest = &text[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if after.starts_with("true") {
+        Some(true)
+    } else if after.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parses a BodySlide `.xml` preset (`<Preset name="..."> <SetSlider name="..." value="..."/> </Preset>`)
+/// and maps standard CBBE / 3BA / BHUNP slider names cleanly onto GTA VI's native `GC*` channels.
+pub fn parse_bodyslide_xml(text: &str, fallback_name: &str) -> Option<VicbbePreset> {
+    if !text.contains("<SetSlider") && !text.contains("<Preset") {
+        return None;
+    }
+    let mut name = fallback_name.to_string();
+    if let Some(p) = text.find("<Preset") {
+        let head = &text[p..];
+        if let Some(end) = head.find('>') {
+            if let Some(n) = xml_attr(&head[..end], "name") {
+                if !n.trim().is_empty() {
+                    name = n.to_string();
+                }
+            }
+        }
+    }
+
+    let mut acc: BTreeMap<&'static str, f32> = BTreeMap::new();
+    let mut add = |id: &'static str, delta: f32| {
+        let e = acc.entry(id).or_insert(0.0);
+        *e = (*e + delta).clamp(-2.5, 2.5);
+    };
+
+    let mut rest = text;
+    while let Some(idx) = rest.find("<SetSlider") {
+        rest = &rest[idx + 10..];
+        let Some(end) = rest.find('>') else { break };
+        let tag = &rest[..end];
+        rest = &rest[end + 1..];
+
+        // Prefer "big" (100-weight) entries when both "small" and "big" exist; skip explicit "small".
+        if let Some(sz) = xml_attr(tag, "size") {
+            if sz.eq_ignore_ascii_case("small") {
+                continue;
+            }
+        }
+        let Some(sname) = xml_attr(tag, "name") else { continue };
+        let Some(val_str) = xml_attr(tag, "value") else { continue };
+        let Ok(raw_pct) = val_str.trim().parse::<f32>() else { continue };
+        if !raw_pct.is_finite() {
+            continue;
+        }
+        let v = (raw_pct / 100.0).clamp(-2.0, 2.0);
+        match sname.trim().to_ascii_lowercase().as_str() {
+            "breasts" | "breastsnewsh" | "breastssh" | "breastsize" => add("gcbreasts", v * 0.90),
+            "breastssmall" => add("gcbreasts", -v * 0.70),
+            "breastheight" => add("gcbreastheight", v * 0.70),
+            "breastgravity" | "breastgravity2" => add("gcbreastheight", -v * 0.55),
+            "breastcleavage" => add("gccleavage", v * 0.80),
+            "breastwidth" | "breastspacing" => add("gcbreastspacing", v * 0.65),
+            "pushup" | "breastsfantasy" | "breastperky" => add("gcplasticbreasts", v * 0.75),
+            "waist" | "slimwaist" => add("gcweightbelly", -v * 0.55),
+            "chubbywaist" | "belly" | "bigbelly" => add("gcweightbelly", v * 0.75),
+            "butt" | "buttshape2" | "applecheeks" | "roundass" => {
+                add("gcbutt", v * 0.60);
+                add("gcweightbutt", v * 0.65);
+            }
+            "buttsmall" => add("gcweightbutt", -v * 0.60),
+            "hipbone" | "hips" | "chubbyhips" | "widehips" => {
+                add("gchipwidth", v * 0.80);
+                add("gcweighthip", v * 0.55);
+            }
+            "thighs" | "chubbythighs" | "legs" => add("gcweightthigh", v * 0.70),
+            "slimthighs" => add("gcweightthigh", -v * 0.55),
+            "calves" => add("gcmusclecalf", v * 0.60),
+            "arms" | "chubbyarms" => add("gcweightarm", v * 0.65),
+            "shoulders" | "shoulderwidth" => add("gcmuscleshoulder", v * 0.60),
+            "muscle" | "muscular" | "abs" | "sixpack" => {
+                add("gcmusclebelly", v * 0.85);
+                add("gcmusclebutt", v * 0.55);
+                add("gcmusclethigh", v * 0.55);
+            }
+            _ => {}
+        }
+    }
+
+    if acc.is_empty() {
+        return None;
+    }
+    let morphs: Vec<(String, f32)> = acc
+        .into_iter()
+        .filter(|(_, v)| v.abs() >= 0.01)
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    if morphs.is_empty() {
+        return None;
+    }
+    Some(VicbbePreset {
+        name,
+        is_male: false,
+        uncapped: false,
+        normal_tier: NormalTier::Auto,
+        morphs,
+    })
+}
+
+fn xml_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=\"");
+    let pos = tag.find(&needle)?;
+    let rest = &tag[pos + needle.len()..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
 /// Per-character continuous slider state (`[0] = Jason`, `[1] = Lucia`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CharacterSliders {
     pub active_preset: String,
     pub values: BTreeMap<String, f32>,
+    /// Native GTA VI `0x31266ed5` skin normal / cavity-map tier (`Auto / Smooth / Athletic / Six-Pack Abs / Heavy`).
+    pub normal_tier: NormalTier,
     /// Native `Mat34V` ped height multiplier (`0.50..=2.00`, `1.00` = Vanilla untouched).
     /// Always works independently of CBBE / `vi_body` yielding!
     pub height: f32,
@@ -868,6 +1289,7 @@ impl Default for CharacterSliders {
         Self {
             active_preset: String::new(),
             values: BTreeMap::new(),
+            normal_tier: NormalTier::Auto,
             height: crate::height::VANILLA_SCALE,
             head_scale: crate::height::VANILLA_SCALE,
             breast_jiggle: crate::height::VANILLA_SCALE,
@@ -948,17 +1370,52 @@ impl CharacterSliders {
     pub fn clear(&mut self) {
         self.active_preset.clear();
         self.values.clear();
+        self.normal_tier = NormalTier::Auto;
     }
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
 
+    /// Resolves `self.normal_tier` (evaluating `NormalTier::Auto` from current muscle & weight channels).
+    pub fn resolved_normal_tier(&self) -> NormalTier {
+        if self.normal_tier != NormalTier::Auto {
+            return self.normal_tier;
+        }
+        let muscle = self
+            .get("gcmusclebelly")
+            .max(self.get("gcmusclechest"))
+            .max(self.get("gcmuscleupperarm"));
+        let weight = self
+            .get("gcweightbelly")
+            .max(self.get("gcweighthip"))
+            .max(self.get("gcweightbutt"));
+        if muscle >= 0.72 {
+            NormalTier::SixPackAbs
+        } else if muscle >= 0.35 {
+            NormalTier::Athletic
+        } else if weight >= 0.55 {
+            NormalTier::Heavy
+        } else {
+            NormalTier::Smooth
+        }
+    }
+
     pub fn apply_starter(&mut self, preset: &StarterPreset) {
         self.values.clear();
         self.active_preset = preset.name.to_string();
+        self.normal_tier = preset.normal_tier;
         for &(k, v) in preset.values {
             self.set(k, v);
+        }
+    }
+
+    pub fn apply_vicbbe_preset(&mut self, preset: &VicbbePreset) {
+        self.values.clear();
+        self.active_preset = preset.name.clone();
+        self.normal_tier = preset.normal_tier;
+        for (k, v) in &preset.morphs {
+            self.set(k, *v);
         }
     }
 }
@@ -976,6 +1433,7 @@ pub struct SliderStore {
     pub yield_scale_in_intimacy: bool,
     pub auto_align_intimacy: bool,
     pub auto_reset_align_on_exit: bool,
+    pub obody_world_auto: bool,
     pub align_contact_mode: crate::height::AlignContactMode,
     pub toml_cbbe: Option<CbbeCompatMode>,
     pub toml_native_wardrobe: Option<bool>,
@@ -1004,6 +1462,7 @@ impl Default for SliderStore {
             yield_scale_in_intimacy: true,
             auto_align_intimacy: true,
             auto_reset_align_on_exit: true,
+            obody_world_auto: false,
             align_contact_mode: crate::height::AlignContactMode::Auto,
             toml_cbbe: None,
             toml_native_wardrobe: None,
@@ -1060,6 +1519,7 @@ impl SliderStore {
             yield_scale_in_intimacy: toml_yield_scale_in_intimacy.unwrap_or(true),
             auto_align_intimacy: toml_auto_align_intimacy.unwrap_or(true),
             auto_reset_align_on_exit: toml_auto_reset_align.unwrap_or(true),
+            obody_world_auto: false,
             align_contact_mode: toml_align_contact_mode.unwrap_or(crate::height::AlignContactMode::Auto),
             toml_cbbe,
             toml_native_wardrobe,
@@ -1206,6 +1666,11 @@ impl SliderStore {
                         });
                     }
                     "auto_reset_align_on_exit" => stored_auto_reset_align = parse_bool(v),
+                    "obody_world_auto" => {
+                        if let Some(b) = parse_bool(v) {
+                            self.obody_world_auto = b;
+                        }
+                    }
                     "toml_auto_reset_align" => {
                         seen_toml_auto_reset_align = Some(if v.eq_ignore_ascii_case("none") {
                             None
@@ -1268,6 +1733,10 @@ impl SliderStore {
                 Some(slot) => {
                     if k == "preset" {
                         self.leads[slot].active_preset = v.to_string();
+                    } else if k == "normal_tier" {
+                        if let Some(t) = NormalTier::parse_key(v) {
+                            self.leads[slot].normal_tier = t;
+                        }
                     } else if k == "height" {
                         if let Some(h) = crate::height::parse_value(v) {
                             stored_height[slot] = Some(h);
@@ -1522,6 +1991,7 @@ impl SliderStore {
             }
         ));
         out.push_str(&format!("auto_reset_align_on_exit={}\n", self.auto_reset_align_on_exit));
+        out.push_str(&format!("obody_world_auto={}\n", self.obody_world_auto));
         out.push_str(&format!(
             "toml_auto_reset_align={}\n",
             match self.toml_auto_reset_align {
@@ -1562,6 +2032,9 @@ impl SliderStore {
             if !lead.active_preset.is_empty() {
                 out.push_str(&format!("preset={}\n", lead.active_preset));
             }
+            if lead.normal_tier != NormalTier::Auto {
+                out.push_str(&format!("normal_tier={}\n", lead.normal_tier.as_key()));
+            }
             if lead.has_custom_height() {
                 out.push_str(&format!("height={:.2}\n", lead.height()));
             }
@@ -1590,6 +2063,7 @@ impl SliderStore {
     pub fn sync_atomics(&self) {
         SLIDERS_YIELDING.store(self.cbbe_yielding(), Ordering::Release);
         SLIDERS_UNCAPPED.store(self.uncapped, Ordering::Release);
+        OBODY_WORLD_AUTO.store(self.obody_world_auto, Ordering::Release);
         crate::height::set_yield_in_intimacy(self.yield_scale_in_intimacy);
         crate::height::set_auto_align_config(self.auto_align_intimacy, self.align_contact_mode);
         for slot in 0..2 {
@@ -1601,6 +2075,7 @@ impl SliderStore {
                 SLOT_VALUES[slot][i].store(v.to_bits(), Ordering::Relaxed);
             }
             SLOT_ACTIVE[slot].store(active, Ordering::Release);
+            SLOT_NORMAL_TIER[slot].store(lead.resolved_normal_tier().as_concrete_u32(), Ordering::Release);
         }
     }
 }
@@ -1619,10 +2094,13 @@ static EXTERNAL_BODY_MOD: AtomicBool = AtomicBool::new(false);
 static BODYSHAPE_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static SLIDERS_YIELDING: AtomicBool = AtomicBool::new(false);
 static SLIDERS_UNCAPPED: AtomicBool = AtomicBool::new(false);
+static OBODY_WORLD_AUTO: AtomicBool = AtomicBool::new(false);
 static SLOT_ACTIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static SLOT_NORMAL_TIER: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 static SLOT_VALUES: [[AtomicU32; NUM_CHANNELS]; 2] =
     [const { [const { AtomicU32::new(0) }; NUM_CHANNELS] }; 2];
 static ORIG_APPLY_BODYSHAPE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_LOOKUP_FLEX31266: AtomicUsize = AtomicUsize::new(0);
 static HOOK_APPLIES: AtomicU32 = AtomicU32::new(0);
 
 /// Returns `true` if an external CBBE / `vi_body` / VISF body hook was detected in the game image.
@@ -1677,6 +2155,73 @@ mod runtime {
     const NS_BODY_EXPR: u64 = 0x8332_88FB;
     const JASON_MODEL: u64 = 0xFBF1_DAE4_1545_B75D;
     const LUCIA_MODEL: u64 = 0x6B13_B6B4_3F95_9856;
+    const MANDY_MODEL: u64 = 0x9546_0BFD_B390_7738;
+    const VICKI_MODEL: u64 = 0x6307_3D1E_E4A0_783A;
+
+    const TAG_ATHLETIC: u32 = 0xAD22_B2C5;
+    const TAG_MAX_MUSCLE: u32 = 0xB81F_A1E0;
+    const TAG_HEAVY: u32 = 0x4527_95E0;
+
+    const MANDY_BODYUPPERS: u32 = 0x806B_7D17;
+    const MANDY_BODYLOWERS: u32 = 0x2D33_8191;
+    const VICKI_BODYUPPERS: u32 = 0x0E90_6361;
+    const VICKI_BODYLOWERS: u32 = 0x322B_75C7;
+    const LUCIA_BODYUPPERS: &[u32] = &[0x492E_EE75, 0x5CA5_6403, 0x6675_A3A8];
+    const LUCIA_BODYLOWERS: &[u32] = &[0x07D2_7AF3, 0xC692_BC3F, 0x06BE_D6F8, 0xDC18_0DCE];
+    const JASON_BODYUPPERS: &[u32] = &[0x3799_C88D, 0xB9BA_B173, 0x2DFA_D671];
+    const JASON_BODYLOWERS: &[u32] = &[0xA653_999B, 0x2578_9079, 0x6D06_9BF3, 0xE13A_2B84];
+
+    #[repr(C)]
+    struct FlexTex31266 {
+        vtable: u64,
+        b4932687: u64,
+        cca891ec: u64,
+        d5d6bb54: u64,
+        d677df1b8: u64,
+    }
+
+    static FEM_UPPER_ATHLETIC: FlexTex31266 = FlexTex31266 {
+        vtable: 0,
+        b4932687: 0x3639_210E_AB79_1B13,
+        cca891ec: 0x8A91_A429_84FC_FC70,
+        d5d6bb54: 0xEE17_934D_D460_4B17,
+        d677df1b8: 0x9D6B_09AC_E2D8_6289,
+    };
+    static FEM_UPPER_MAX_MUSCLE: FlexTex31266 = FlexTex31266 {
+        vtable: 0,
+        b4932687: 0x3639_210E_AB79_1B13,
+        cca891ec: 0xC52E_C15A_883B_DFC3,
+        d5d6bb54: 0x5135_FFD9_A126_C9A8,
+        d677df1b8: 0x9D6B_09AC_E2D8_6289,
+    };
+    static FEM_UPPER_HEAVY: FlexTex31266 = FlexTex31266 {
+        vtable: 0,
+        b4932687: 0x3639_210E_AB79_1B13,
+        cca891ec: 0x567B_4B5E_7D3D_356A,
+        d5d6bb54: 0x3447_79A1_D243_14FD,
+        d677df1b8: 0x9D6B_09AC_E2D8_6289,
+    };
+    static FEM_LOWER_ATHLETIC: FlexTex31266 = FlexTex31266 {
+        vtable: 0,
+        b4932687: 0x36B1_9C78_29A1_5CFD,
+        cca891ec: 0xACF8_EA52_F8C9_2050,
+        d5d6bb54: 0xE8AE_2703_0C87_2FF3,
+        d677df1b8: 0xB7A8_92D9_4937_FDF0,
+    };
+    static FEM_LOWER_MAX_MUSCLE: FlexTex31266 = FlexTex31266 {
+        vtable: 0,
+        b4932687: 0x36B1_9C78_29A1_5CFD,
+        cca891ec: 0x8286_C5E8_E51B_7F6A,
+        d5d6bb54: 0x1F70_802F_69D9_CDB3,
+        d677df1b8: 0xB7A8_92D9_4937_FDF0,
+    };
+    static FEM_LOWER_HEAVY: FlexTex31266 = FlexTex31266 {
+        vtable: 0,
+        b4932687: 0x36B1_9C78_29A1_5CFD,
+        cca891ec: 0x7D26_0222_9C5E_A1F3,
+        d5d6bb54: 0x6AD9_3594_BC3B_8F3A,
+        d677df1b8: 0xB7A8_92D9_4937_FDF0,
+    };
 
     #[inline]
     fn valid_ptr(p: usize) -> bool {
@@ -1703,13 +2248,13 @@ mod runtime {
         None
     }
 
-    /// Reads the ped's model key (`[ped + 0x20] -> +0x60`) and maps Jason -> 0, Lucia -> 1.
+    /// Reads the ped's model key (`[ped + 0x20] -> +0x60`) and maps Jason -> 0, Lucia/Mandy/Vicky -> 1.
     fn lead_slot_of_ped(ped: usize) -> Option<usize> {
         let arch = rd::<usize>(ped + 0x20).filter(|&p| valid_ptr(p))?;
         let key = rd::<u64>(arch + 0x60)?;
         match key {
             JASON_MODEL => Some(0),
-            LUCIA_MODEL => Some(1),
+            LUCIA_MODEL | MANDY_MODEL | VICKI_MODEL => Some(1),
             _ => None,
         }
     }
@@ -1827,21 +2372,105 @@ mod runtime {
         if !valid_ptr(ped) {
             return;
         }
-        let Some(slot) = lead_slot_of_ped(ped) else {
+        if let Some(slot) = lead_slot_of_ped(ped) {
+            if !SLOT_ACTIVE[slot].load(Ordering::Acquire) {
+                return;
+            }
+            let mut vals = [0.0f32; NUM_CHANNELS];
+            for i in 0..NUM_CHANNELS {
+                vals[i] = f32::from_bits(SLOT_VALUES[slot][i].load(Ordering::Relaxed));
+            }
+            let uncapped = SLIDERS_UNCAPPED.load(Ordering::Acquire);
+            let (e_ok, r_ok) = apply_values_to_ped(ped, slot == 0, uncapped, &vals);
+            if e_ok || r_ok {
+                HOOK_APPLIES.fetch_add(1, Ordering::Relaxed);
+            }
             return;
+        }
+        // Optional OBody World NPC Auto-Distribution (OFF by default; auto-yields when `vi_body.dll` is active).
+        if OBODY_WORLD_AUTO.load(Ordering::Acquire) {
+            if let Some(arch) = rd::<usize>(ped + 0x20).filter(|&p| valid_ptr(p)) {
+                if let Some(key) = rd::<u64>(arch + 0x60) {
+                    let fem_presets: [usize; 7] = [0, 1, 2, 3, 4, 5, 6];
+                    let pick = fem_presets[((key ^ (key >> 17)) as usize) % fem_presets.len()];
+                    let preset = &STARTER_PRESETS[pick];
+                    let mut vals = [0.0f32; NUM_CHANNELS];
+                    for &(id, v) in preset.values {
+                        if let Some(ci) = channel_index(id) {
+                            vals[ci] = v;
+                        }
+                    }
+                    let uncapped = SLIDERS_UNCAPPED.load(Ordering::Acquire) || preset.uncapped;
+                    let _ = apply_values_to_ped(ped, false, uncapped, &vals);
+                }
+            }
+        }
+    }
+
+    /// Safely chained hook on `RVA_LOOKUP_FLEX31266` (`0x03E4_95E0`) for native GTA VI skin
+    /// normal/cavity map tiers (`Smooth / Athletic / Six-Pack Abs / Heavy`) on Lucia, Jason,
+    /// Mandy, and Vicky. Passes straight through whenever `SLIDERS_YIELDING` is active so
+    /// external `vi_body.dll` retains full control if installed alongside.
+    unsafe extern "system" fn hook_lookup_flex31266(
+        variant: u32,
+        piece_id: u32,
+        bodytype_tag: u32,
+        store: u32,
+    ) -> usize {
+        let orig_addr = ORIG_LOOKUP_FLEX31266.load(Ordering::Acquire);
+        if orig_addr == 0 {
+            return 0;
+        }
+        let orig: unsafe extern "system" fn(u32, u32, u32, u32) -> usize =
+            core::mem::transmute(orig_addr);
+        if SLIDERS_YIELDING.load(Ordering::Acquire) {
+            return orig(variant, piece_id, bodytype_tag, store);
+        }
+        // 1. Lucia & Jason: remap native bodytype_tag directly.
+        let native_slot = if LUCIA_BODYUPPERS.contains(&piece_id) || LUCIA_BODYLOWERS.contains(&piece_id) {
+            Some(1usize)
+        } else if JASON_BODYUPPERS.contains(&piece_id) || JASON_BODYLOWERS.contains(&piece_id) {
+            Some(0usize)
+        } else {
+            None
         };
-        if !SLOT_ACTIVE[slot].load(Ordering::Acquire) {
-            return;
+        if let Some(slot) = native_slot {
+            let tier = SLOT_NORMAL_TIER[slot].load(Ordering::Acquire);
+            let new_tag = match tier {
+                1 => TAG_ATHLETIC,
+                2 => TAG_MAX_MUSCLE,
+                3 => TAG_HEAVY,
+                _ => bodytype_tag,
+            };
+            let res = orig(variant, piece_id, new_tag, store);
+            if res != 0 {
+                return res;
+            }
+            return orig(variant, piece_id, bodytype_tag, store);
         }
-        let mut vals = [0.0f32; NUM_CHANNELS];
-        for i in 0..NUM_CHANNELS {
-            vals[i] = f32::from_bits(SLOT_VALUES[slot][i].load(Ordering::Relaxed));
+        // 2. Mandy & Vicky: preserve diffuse & areolas 100%, swap only sculpted normal/cavity map set.
+        let res = orig(variant, piece_id, bodytype_tag, store);
+        if res == 0 {
+            return 0;
         }
-        let uncapped = SLIDERS_UNCAPPED.load(Ordering::Acquire);
-        let (e_ok, r_ok) = apply_values_to_ped(ped, slot == 0, uncapped, &vals);
-        if e_ok || r_ok {
-            HOOK_APPLIES.fetch_add(1, Ordering::Relaxed);
-        }
+        let is_upper = if piece_id == MANDY_BODYUPPERS || piece_id == VICKI_BODYUPPERS {
+            true
+        } else if piece_id == MANDY_BODYLOWERS || piece_id == VICKI_BODYLOWERS {
+            false
+        } else {
+            return res;
+        };
+        let tier = SLOT_NORMAL_TIER[1].load(Ordering::Acquire);
+        let out: *const FlexTex31266 = match (is_upper, tier) {
+            (true, 1) => &FEM_UPPER_ATHLETIC,
+            (true, 2) => &FEM_UPPER_MAX_MUSCLE,
+            (true, 3) => &FEM_UPPER_HEAVY,
+            (false, 1) => &FEM_LOWER_ATHLETIC,
+            (false, 2) => &FEM_LOWER_MAX_MUSCLE,
+            (false, 3) => &FEM_LOWER_HEAVY,
+            _ => return res,
+        };
+        out as usize
     }
 
     /// Probes for external CBBE / `vi_body` / VISF hooks and installs our `RVA_APPLY_BODYSHAPE`
@@ -1862,7 +2491,10 @@ mod runtime {
         let flex_patched = unsafe {
             hooks::is_prologue_patched(base, size, RVA_LOOKUP_FLEX31266, PROLOGUE_FLEX31266)
         };
-        let ext = bodyshape_patched || skel_patched || flex_patched;
+        // Only treat `ApplyBodyshape` or `LookupFlex31266` hooks as external CBBE / `vi_body.dll`!
+        // `crSkeleton::PoseAndUpdateFused` (`0x04DA_5740`) is also hooked by animation/posing mods
+        // like Hot CofVIe & VISE that do NOT own body morphs, so never yield `GC*` sliders to it.
+        let ext = bodyshape_patched || flex_patched;
         EXTERNAL_BODY_MOD.store(ext, Ordering::Release);
 
         let yielding = match mode {
@@ -1872,9 +2504,9 @@ mod runtime {
         };
         SLIDERS_YIELDING.store(yielding, Ordering::Release);
 
-        if ext {
+        if ext || skel_patched {
             viper::log!(
-                "sliders: external CBBE/body mod detected (bodyshape={bodyshape_patched}, skel={skel_patched}, flex={flex_patched}); compat={} yielding={yielding}",
+                "sliders: hook probe (bodyshape={bodyshape_patched}, flex={flex_patched}, skel={skel_patched}); external_cbbe={ext} compat={} yielding={yielding}",
                 mode.as_key()
             );
         }
@@ -1908,6 +2540,18 @@ mod runtime {
             Err(e) => {
                 viper::log!("sliders: ApplyBodyshape hook skipped: {e}");
             }
+        }
+
+        if !flex_patched && !SLIDERS_YIELDING.load(Ordering::Acquire) {
+            let m_flex = unsafe {
+                crate::wardrobe_native::detour_or_chain_rva(
+                    RVA_LOOKUP_FLEX31266,
+                    PROLOGUE_FLEX31266,
+                    hook_lookup_flex31266 as *const () as usize,
+                    &ORIG_LOOKUP_FLEX31266,
+                )
+            };
+            viper::log!("sliders: LookupFlex31266 normal-tier hook ({:?})", m_flex);
         }
     }
 }
@@ -2129,5 +2773,73 @@ mod tests {
         for bh in crate::body_hair::BODY_HAIR_KINDS {
             assert!(!is_cbbe_protected_kind(bh, false), "CBBE compat must NEVER block body hair kind {bh:#010x}");
         }
+    }
+
+    #[test]
+    fn vicbbe_json_xml_and_normal_tier_round_trip() {
+        let json = r#"{
+            "schema_version": 1,
+            "name": "CBBE Curvy Hourglass",
+            "gender": "female",
+            "uncapped": true,
+            "normal_tier": "sixpack",
+            "morphs": {
+                "gcbreasts": 0.85,
+                "gchipwidth": 0.80,
+                "gcmusclebelly": 0.75,
+                "unknown_ignored": 1.0
+            }
+        }"#;
+        let p = parse_vicbbe_json(json, "fallback").expect("valid VICBBE JSON");
+        assert_eq!(p.name, "CBBE Curvy Hourglass");
+        assert!(!p.is_male);
+        assert!(p.uncapped);
+        assert_eq!(p.normal_tier, NormalTier::SixPackAbs);
+        assert_eq!(p.morphs.len(), 3);
+
+        let mut lead = CharacterSliders::default();
+        lead.apply_vicbbe_preset(&p);
+        assert_eq!(lead.normal_tier, NormalTier::SixPackAbs);
+        assert_eq!(lead.resolved_normal_tier(), NormalTier::SixPackAbs);
+        assert!((lead.get("gcbreasts") - 0.85).abs() < 0.01);
+
+        // Auto normal tier derives SixPackAbs from high muscle and Smooth from default.
+        lead.normal_tier = NormalTier::Auto;
+        assert_eq!(lead.resolved_normal_tier(), NormalTier::SixPackAbs);
+        lead.clear();
+        assert_eq!(lead.resolved_normal_tier(), NormalTier::Smooth);
+
+        // BodySlide XML parses "big" sliders and skips "small" duplicates cleanly.
+        let xml = r#"<SliderPresets>
+            <Preset name="3BA Bombshell">
+                <SetSlider name="Breasts" size="small" value="20"/>
+                <SetSlider name="Breasts" size="big" value="100"/>
+                <SetSlider name="Waist" size="big" value="80"/>
+                <SetSlider name="AppleCheeks" size="big" value="90"/>
+            </Preset>
+        </SliderPresets>"#;
+        let xp = parse_bodyslide_xml(xml, "fallback").expect("valid BodySlide XML");
+        assert_eq!(xp.name, "3BA Bombshell");
+        assert!(xp.morphs.iter().any(|(k, v)| k == "gcbreasts" && *v > 0.85));
+        assert!(xp.morphs.iter().any(|(k, v)| k == "gcweightbelly" && *v < -0.40));
+
+        // 12-preset starter pack: 7 female + 5 male.
+        let fem_n = STARTER_PRESETS.iter().filter(|p| !p.is_male).count();
+        let male_n = STARTER_PRESETS.iter().filter(|p| p.is_male).count();
+        assert_eq!(fem_n, 7);
+        assert_eq!(male_n, 5);
+
+        // serialize_vicbbe_json round-trips cleanly through parse_vicbbe_json.
+        let mut custom = CharacterSliders::default();
+        custom.set("gcbreasts", 0.90);
+        custom.set("gchipwidth", 0.75);
+        custom.normal_tier = NormalTier::Athletic;
+        let out_json = serialize_vicbbe_json("My Custom Lucia", false, true, &custom);
+        let reparsed = parse_vicbbe_json(&out_json, "fallback").expect("round-trip JSON");
+        assert_eq!(reparsed.name, "My Custom Lucia");
+        assert!(!reparsed.is_male);
+        assert!(reparsed.uncapped);
+        assert_eq!(reparsed.normal_tier, NormalTier::Athletic);
+        assert_eq!(reparsed.morphs.len(), 2);
     }
 }

@@ -34,10 +34,25 @@ use viper::appearance::Item;
 /// Disjoint hash namespace (`0xA99E_3000..=0xA99E_37FF`) — never collides with `bbc-mods` (`0xBEBE_xxxx`).
 pub const TXT_NAMESPACE_MASK: u32 = 0xFFFF_F800;
 pub const TXT_TAB_AM: u32 = 0xA99E_3000;
+pub const TXT_TAB_BS: u32 = 0xA99E_3001;
+pub const TXT_TAB_MV: u32 = 0xA99E_3002;
+pub const TXT_OUTFIT_NAKED: u32 = 0xA99E_3003;
 pub const TXT_CAT_BASE: u32 = 0xA99E_3010;
+/// Ping-pong label hash banks for 1:1 `VICBBE` live-redrawing `Body Studio` slider rows (`0..48`).
+pub const TXT_BS_ROW_A: u32 = 0xA99E_3040;
+pub const TXT_BS_ROW_B: u32 = 0xA99E_3080;
 pub const TXT_LEAF_BASE: u32 = 0xA99E_3100;
 
 pub const MAX_CATS: usize = 16;
+/// Categories `0..14` live inside the `"Appearance Menu"` 2-level tab.
+pub const MAX_AM_CATS: usize = 14;
+/// Dedicated flat 1-level top-level `"Body Studio"` tab slot (`TXT_TAB_BS`).
+pub const CAT_IDX_BS: usize = 14;
+/// Dedicated flat 1-level top-level `"Mandy and Vicki"` tab slot (`TXT_TAB_MV`).
+pub const CAT_IDX_MV: usize = 15;
+/// Safe ceiling for direct leaf rows in top-level `Body Studio` / `Mandy and Vicki` tabs
+/// (stays strictly under GTA VI's 64-row UI tab pool limit).
+pub const MAX_FLAT_TAB_LEAVES: usize = 48;
 pub const MAX_LEAVES_PER_CAT: usize = 96;
 const LABEL_SLOTS: usize = 0x700; // covers 0x000..=0x6FF (1 tab + 16 cats + 16*96=1536 leaves <= 0x800)
 const LABEL_CAP: usize = 64;
@@ -86,9 +101,53 @@ pub const fn leaf_hash(cat_idx: usize, item_idx: usize) -> u32 {
     TXT_LEAF_BASE + (cat_idx * MAX_LEAVES_PER_CAT + item_idx) as u32
 }
 
+/// Returns the current ping-pong label hash for `Body Studio` row `idx` (`parity`: false=A, true=B).
+#[inline]
+pub const fn bs_row_hash(idx: usize, parity: bool) -> u32 {
+    if parity {
+        TXT_BS_ROW_B + idx as u32
+    } else {
+        TXT_BS_ROW_A + idx as u32
+    }
+}
+
+/// Decodes a `Body Studio` ping-pong row hash back to `0..MAX_FLAT_TAB_LEAVES`.
+#[inline]
+pub const fn decode_bs_row_hash(hash: u32) -> Option<usize> {
+    if hash >= TXT_BS_ROW_A && hash < TXT_BS_ROW_A + MAX_FLAT_TAB_LEAVES as u32 {
+        Some((hash - TXT_BS_ROW_A) as usize)
+    } else if hash >= TXT_BS_ROW_B && hash < TXT_BS_ROW_B + MAX_FLAT_TAB_LEAVES as u32 {
+        Some((hash - TXT_BS_ROW_B) as usize)
+    } else {
+        None
+    }
+}
+
+/// Exact 1:1 `VICBBE` 8-segment ASCII slider bar (`[--------]` to `[========]`).
+pub fn slider_bar(val: f32, lo: f32, hi: f32) -> &'static str {
+    const BARS: [&str; 9] = [
+        "[--------]",
+        "[=-------]",
+        "[==------]",
+        "[===-----]",
+        "[====----]",
+        "[=====---]",
+        "[======--]",
+        "[=======-]",
+        "[========]",
+    ];
+    let span = (hi - lo).max(0.001);
+    let t = ((val - lo) / span).clamp(0.0, 1.0);
+    let filled = (t * 8.0 + 0.5) as usize;
+    BARS[filled.min(8)]
+}
+
 /// Decodes a leaf `CatalogNode` / `CTheText` hash back to `(cat_idx, item_idx)`.
 #[inline]
 pub const fn decode_leaf_hash(hash: u32) -> Option<(usize, usize)> {
+    if let Some(ri) = decode_bs_row_hash(hash) {
+        return Some((CAT_IDX_BS, ri));
+    }
     if hash >= TXT_LEAF_BASE {
         let off = (hash - TXT_LEAF_BASE) as usize;
         let cat = off / MAX_LEAVES_PER_CAT;
@@ -199,6 +258,64 @@ pub enum NativeEntry {
     StripAllClothing {
         label: String,
     },
+    /// Built-in CBBE/HIMBO Body Studio starter preset (hover previews live; Select commits).
+    BodyPreset {
+        label: String,
+        preset_idx: usize,
+    },
+    /// Standalone user VICBBE `.json` / BodySlide `.xml` preset (hover previews live; Select commits).
+    VicbbePreset {
+        label: String,
+        idx: usize,
+    },
+    /// Native GTA VI `0x31266ed5` Skin Normal / Abs Tier (`Auto / Smooth / Athletic / Six-Pack Abs / Heavy`).
+    NormalTier {
+        label: String,
+        tier: crate::sliders::NormalTier,
+    },
+    /// Swaps active female protagonist appearance between Lucia (`0`), Mandy (`1`), and Vicki (`2`).
+    CharacterSwap {
+        label: String,
+        target: u8,
+    },
+    /// Equips clean Naked outfit with post-exit keep-naked verification (preserving saved body/genital hair).
+    NakedOutfit {
+        label: String,
+    },
+    /// Curated Mandy & Vicki mix-and-match outfit or piece (`0..33`, hover previews live; Select commits).
+    MandyVicki {
+        label: String,
+        idx: usize,
+    },
+    /// 1:1 `VICBBE` Body Studio Preset Cycle row (Left/Right cycles installed gender-matched presets live).
+    BodyPresetCycle {
+        label: String,
+    },
+    /// 1:1 `VICBBE` Body Studio single-row horizontal slider (`Breasts: [====----] +0%`, Left/Right adjusts live!).
+    BodySlider {
+        label: String,
+        channel_idx: usize,
+    },
+    /// 1:1 `VICBBE` Body Studio Skin Normal Tier cycle row (Left/Right cycles Auto/Smooth/Athletic/Six-Pack/Heavy).
+    BodyNormalTierCycle {
+        label: String,
+    },
+    /// 1:1 `VICBBE` Body Studio Uncapped Slider Range toggle row (Left/Right or Select toggles).
+    BodyUncappedToggle {
+        label: String,
+    },
+    /// Saves the active protagonist's current body sliders as a brand-new VICBBE `.json` preset.
+    SaveNewBodyPreset {
+        label: String,
+    },
+    /// Saves/updates the active protagonist's current body preset `.json`.
+    SaveBodyPreset {
+        label: String,
+    },
+    /// Resets the active protagonist's body sliders to Stock (0.00).
+    ResetBodyStock {
+        label: String,
+    },
 }
 
 impl NativeEntry {
@@ -218,7 +335,20 @@ impl NativeEntry {
             | Self::BreastJiggle { label, .. }
             | Self::ToggleYieldIntimacy { label }
             | Self::RemovePiece { label, .. }
-            | Self::StripAllClothing { label } => label,
+            | Self::StripAllClothing { label }
+            | Self::BodyPreset { label, .. }
+            | Self::VicbbePreset { label, .. }
+            | Self::NormalTier { label, .. }
+            | Self::CharacterSwap { label, .. }
+            | Self::NakedOutfit { label }
+            | Self::MandyVicki { label, .. }
+            | Self::BodyPresetCycle { label }
+            | Self::BodySlider { label, .. }
+            | Self::BodyNormalTierCycle { label }
+            | Self::BodyUncappedToggle { label }
+            | Self::SaveNewBodyPreset { label }
+            | Self::SaveBodyPreset { label }
+            | Self::ResetBodyStock { label } => label,
         }
     }
 
@@ -235,6 +365,9 @@ impl NativeEntry {
                 | Self::HeadScale { .. }
                 | Self::FacePreset { .. }
                 | Self::BreastJiggle { .. }
+                | Self::BodyPreset { .. }
+                | Self::VicbbePreset { .. }
+                | Self::MandyVicki { .. }
         )
     }
 }
@@ -255,6 +388,10 @@ pub enum PendingCommand {
     Commit { cat: usize, idx: usize },
     /// Restore uncommitted hover preview when backing out of a submenu or switching tabs.
     RestorePreview,
+    /// Player selected our native `Naked` option injected directly under GTA VI's `Outfits` tab.
+    EquipNaked,
+    /// Player pressed Left or Right on row `row` inside the 1:1 `Body Studio` Safehouse Wardrobe tab.
+    BodyStudioStep { row: usize, right: bool },
 }
 
 /// Classification of the live bytes at a hook target before installing or chaining a detour.
@@ -331,7 +468,37 @@ static CAT_NODE_PTRS: [AtomicUsize; MAX_CATS] = [const { AtomicUsize::new(0) }; 
 static WARDROBE_OPENED_PENDING: AtomicBool = AtomicBool::new(false);
 static WARDROBE_EXITED_PENDING: AtomicBool = AtomicBool::new(false);
 static AM_TAB_ENTERED_PENDING: AtomicBool = AtomicBool::new(false);
+static NAKED_PENDING: AtomicBool = AtomicBool::new(false);
 static LAST_OPEN_MS: AtomicU64 = AtomicU64::new(0);
+
+static SHOW_BS_TAB: AtomicBool = AtomicBool::new(false);
+static SHOW_MV_TAB: AtomicBool = AtomicBool::new(false);
+static SHOW_NAKED_OUTFIT: AtomicBool = AtomicBool::new(false);
+
+static BS_TAB_IDX: AtomicU32 = AtomicU32::new(u32::MAX);
+static MV_TAB_IDX: AtomicU32 = AtomicU32::new(u32::MAX);
+static OUTFITS_TAB_IDX: AtomicU32 = AtomicU32::new(0);
+static NAKED_OUTFIT_IDX: AtomicU32 = AtomicU32::new(u32::MAX);
+static OUTFITS_FOCUSED_IDX: AtomicU32 = AtomicU32::new(0);
+
+static BS_TAB_NODE_PTR: AtomicUsize = AtomicUsize::new(0);
+static MV_TAB_NODE_PTR: AtomicUsize = AtomicUsize::new(0);
+static OUTFITS_NODE_PTR: AtomicUsize = AtomicUsize::new(0);
+static NAKED_NODE_PTR: AtomicUsize = AtomicUsize::new(0);
+static BS_STEP_PENDING: AtomicU32 = AtomicU32::new(0);
+static BS_LR_PREV: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static BS_LR_HOLD_MS: AtomicU64 = AtomicU64::new(0);
+static BS_LR_LAST_STEP_MS: AtomicU64 = AtomicU64::new(0);
+static BS_ROW_PARITY: [AtomicBool; MAX_FLAT_TAB_LEAVES] =
+    [const { AtomicBool::new(false) }; MAX_FLAT_TAB_LEAVES];
+static BS_LEAF_NODE_PTRS: [[AtomicUsize; MAX_FLAT_TAB_LEAVES]; 2] =
+    [const { [const { AtomicUsize::new(0) }; MAX_FLAT_TAB_LEAVES] }; 2];
+// Captured live `shop_item` label field pointer per `Body Studio` row (from `RVA_UI_EVENT`),
+// allowing instant 60 FPS Scaleform redraw via `RVA_UI_REFRESH_FIELD` (`0x044D_1200`).
+static BS_LIVE_FIELD_ADDR: [AtomicUsize; MAX_FLAT_TAB_LEAVES] =
+    [const { AtomicUsize::new(0) }; MAX_FLAT_TAB_LEAVES];
+static BS_LIVE_ROOT_HASH: [AtomicU32; MAX_FLAT_TAB_LEAVES] =
+    [const { AtomicU32::new(0) }; MAX_FLAT_TAB_LEAVES];
 
 static COMMIT_PENDING: AtomicBool = AtomicBool::new(false);
 static COMMIT_IDX: AtomicU32 = AtomicU32::new(0);
@@ -356,8 +523,51 @@ static CUR_TAB: AtomicU32 = AtomicU32::new(u32::MAX);
 static AM_TAB_IDX: AtomicU32 = AtomicU32::new(u32::MAX);
 static TOTAL_TABS: AtomicU32 = AtomicU32::new(0);
 static WARDROBE_NODE_PTR: AtomicUsize = AtomicUsize::new(0);
+static LAST_WARDROBE_CAT: AtomicU32 = AtomicU32::new(0);
 static AM_TAB_NODE_PTR: AtomicUsize = AtomicUsize::new(0);
 static TREE_INJECTED: AtomicBool = AtomicBool::new(false);
+/// Per-catalog injection slots (`0 = Lucia 0xD1F7F979`, `1 = Jason 0x584369CB`) so querying both
+/// catalogs within 2 ms NEVER re-allocates or mutates `kids` out from under `SHOP_MENU`!
+static CAT_SLOT_INJECTED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static CAT_SLOT_WN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static CAT_SLOT_AM: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static CAT_SLOT_BS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static CAT_SLOT_MV: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static CAT_SLOT_OUTFITS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static CAT_SLOT_NAKED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static LAST_LOGGED_SYNC_SIG: AtomicU64 = AtomicU64::new(0);
+static LAST_LOGGED_INJECT_SIG: AtomicU64 = AtomicU64::new(0);
+
+// Currently worn item hashes published from `sync_native_wardrobe` so `collect_item_refs`
+// prioritizes guaranteed-owned `ItemRef`s (matching `vi_body::build_pool_and_leaf_meta`) and
+// GTA VI's `SHOP_MENU` NEVER hides our tabs due to unowned donor refs!
+const MAX_WORN_HASHES: usize = 64;
+static WORN_HASHES: [AtomicU32; MAX_WORN_HASHES] = [const { AtomicU32::new(0) }; MAX_WORN_HASHES];
+static WORN_HASH_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Publishes the active protagonist's currently worn item hashes so synthetic Wardrobe leaves
+/// borrow guaranteed-owned `ItemRef`s.
+pub fn set_worn_hashes(hashes: &[u32]) {
+    let n = hashes.len().min(MAX_WORN_HASHES);
+    for (i, &h) in hashes.iter().take(n).enumerate() {
+        WORN_HASHES[i].store(h, Ordering::Relaxed);
+    }
+    WORN_HASH_COUNT.store(n as u32, Ordering::Release);
+}
+
+#[inline]
+fn is_worn_hash(h: u32) -> bool {
+    if h == 0 {
+        return false;
+    }
+    let n = (WORN_HASH_COUNT.load(Ordering::Acquire) as usize).min(MAX_WORN_HASHES);
+    for i in 0..n {
+        if WORN_HASHES[i].load(Ordering::Relaxed) == h {
+            return true;
+        }
+    }
+    false
+}
 static LAST_TAB_SWITCH_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SELECT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_ANY_SELECT_MS: AtomicU64 = AtomicU64::new(0);
@@ -441,6 +651,8 @@ pub fn reset_session_state() {
     CAT_BURST_START_MS.store(0, Ordering::Release);
     EXTERNAL_WARDROBE_COMMIT.store(false, Ordering::Release);
     AM_TAB_ENTERED_PENDING.store(false, Ordering::Release);
+    NAKED_PENDING.store(false, Ordering::Release);
+    OUTFITS_FOCUSED_IDX.store(0, Ordering::Release);
     PREVIEW_PENDING.store(false, Ordering::Release);
     RESTORE_PENDING.store(false, Ordering::Release);
 }
@@ -476,9 +688,98 @@ pub fn has_pending() -> bool {
     WARDROBE_OPENED_PENDING.load(Ordering::Acquire)
         || WARDROBE_EXITED_PENDING.load(Ordering::Acquire)
         || AM_TAB_ENTERED_PENDING.load(Ordering::Acquire)
+        || NAKED_PENDING.load(Ordering::Acquire)
+        || BS_STEP_PENDING.load(Ordering::Acquire) != 0
         || COMMIT_PENDING.load(Ordering::Acquire)
         || RESTORE_PENDING.load(Ordering::Acquire)
         || PREVIEW_PENDING.load(Ordering::Acquire)
+}
+
+/// Returns `true` when the player is currently viewing our standalone `Body Studio` Wardrobe tab.
+pub fn is_on_body_studio_tab() -> bool {
+    IN_WARDROBE.load(Ordering::Acquire)
+        && ON_AM_TAB.load(Ordering::Acquire)
+        && ACTIVE_CAT.load(Ordering::Acquire) == CAT_IDX_BS as u32
+}
+
+/// Polls Left/Right (D-pad, Left Stick, Keyboard Left/Right/A/D) while on the `Body Studio`
+/// Safehouse Wardrobe tab and posts smooth auto-repeating `PendingCommand::BodyStudioStep` events.
+pub fn poll_body_studio_lr(now_ms: u64) {
+    if !is_on_body_studio_tab() {
+        BS_LR_PREV.store(0, Ordering::Release);
+        return;
+    }
+    let pad = viper::pad::read_game_pad(now_ms);
+    let mut dir: u8 = 0; // 1 = left, 2 = right
+    if (pad.buttons & viper::pad::BTN_DPAD_LEFT) != 0 || pad.left_stick_x < -16_000 {
+        dir = 1;
+    } else if (pad.buttons & viper::pad::BTN_DPAD_RIGHT) != 0 || pad.left_stick_x > 16_000 {
+        dir = 2;
+    }
+    #[cfg(all(not(test), target_os = "windows", target_arch = "x86_64"))]
+    if dir == 0 {
+        if let Some(api) = viper_rt::win32::api() {
+            unsafe {
+                // VK_LEFT = 0x25, VK_RIGHT = 0x27, 'A' = 0x41, 'D' = 0x44
+                let left = ((api.get_async_key_state)(0x25) as u16 & 0x8000) != 0
+                    || ((api.get_async_key_state)(0x41) as u16 & 0x8000) != 0;
+                let right = ((api.get_async_key_state)(0x27) as u16 & 0x8000) != 0
+                    || ((api.get_async_key_state)(0x44) as u16 & 0x8000) != 0;
+                if left && !right {
+                    dir = 1;
+                } else if right && !left {
+                    dir = 2;
+                }
+            }
+        }
+    }
+    let prev = BS_LR_PREV.swap(dir, Ordering::AcqRel);
+    if dir == 0 {
+        return;
+    }
+    let fire = if dir != prev {
+        BS_LR_HOLD_MS.store(now_ms, Ordering::Release);
+        BS_LR_LAST_STEP_MS.store(now_ms, Ordering::Release);
+        true
+    } else {
+        let held = now_ms.saturating_sub(BS_LR_HOLD_MS.load(Ordering::Acquire));
+        let since = now_ms.saturating_sub(BS_LR_LAST_STEP_MS.load(Ordering::Acquire));
+        if held >= 320 && since >= 75 {
+            BS_LR_LAST_STEP_MS.store(now_ms, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    };
+    if fire {
+        let row = FOCUSED_IDX.load(Ordering::Acquire) as usize;
+        if row < MAX_FLAT_TAB_LEAVES {
+            let packed = ((row as u32) << 8) | u32::from(dir);
+            BS_STEP_PENDING.store(packed, Ordering::Release);
+        }
+    }
+}
+
+/// Updates a `Body Studio` row's label live at 60 FPS using ping-pong hash alternation
+/// (`TXT_BS_ROW_A + idx` <-> `TXT_BS_ROW_B + idx`) and triggers native Scaleform field refresh!
+pub fn update_bs_row_label_live(idx: usize, text: &str) {
+    if idx >= MAX_FLAT_TAB_LEAVES {
+        return;
+    }
+    let next_parity = !BS_ROW_PARITY[idx].load(Ordering::Acquire);
+    let new_hash = bs_row_hash(idx, next_parity);
+    set_label(new_hash, text);
+    BS_ROW_PARITY[idx].store(next_parity, Ordering::Release);
+    for slot in 0..2 {
+        let node_ptr = BS_LEAF_NODE_PTRS[slot][idx].load(Ordering::Acquire);
+        if node_ptr >= 0x1_0000 {
+            unsafe {
+                (*(node_ptr as *mut CatalogNode)).hash = new_hash;
+            }
+        }
+    }
+    #[cfg(all(not(test), target_os = "windows", target_arch = "x86_64"))]
+    runtime::refresh_bs_live_row(idx, new_hash);
 }
 
 /// Updates whether the injected `"Appearance Menu"` tab is shown in the safehouse wardrobe.
@@ -523,7 +824,10 @@ pub fn set_label(hash: u32, text: &str) {
 /// Syncs the dynamic 2-level category -> leaf tree shown inside the native `"Appearance Menu"` tab.
 pub fn sync_categories(categories: &[NativeCategory]) {
     set_label(TXT_TAB_AM, "Appearance Menu");
-    let cat_n = categories.len().min(MAX_CATS);
+    set_label(TXT_TAB_BS, "Body Studio");
+    set_label(TXT_TAB_MV, "Mandy and Vicki");
+    set_label(TXT_OUTFIT_NAKED, "Naked");
+    let cat_n = categories.len().min(MAX_AM_CATS);
     let mut total_leaves = 0usize;
     for (ci, cat) in categories.iter().take(cat_n).enumerate() {
         set_label(cat_hash(ci), &cat.label);
@@ -534,19 +838,54 @@ pub fn sync_categories(categories: &[NativeCategory]) {
         total_leaves += leaf_n;
         CAT_LEAF_COUNTS[ci].store(leaf_n as u32, Ordering::Release);
     }
-    for ci in cat_n..MAX_CATS {
+    for ci in cat_n..MAX_AM_CATS {
         CAT_LEAF_COUNTS[ci].store(0, Ordering::Release);
     }
     CAT_COUNT.store(cat_n as u32, Ordering::Release);
     update_injected_counts(cat_n);
     if TREE_INJECTED.load(Ordering::Acquire) && cat_n > 0 {
-        #[cfg(not(test))]
-        viper::log!(
-            "wardrobe_native: synced {cat_n} categories ({total_leaves} entries) into live Wardrobe tree"
-        );
+        let sig = ((cat_n as u64) << 32) | (total_leaves as u64);
+        if LAST_LOGGED_SYNC_SIG.swap(sig, Ordering::AcqRel) != sig {
+            #[cfg(not(test))]
+            viper::log!(
+                "wardrobe_native: synced {cat_n} categories ({total_leaves} entries) into live Wardrobe tree"
+            );
+        }
         #[cfg(test)]
         let _ = total_leaves;
     }
+}
+
+/// Syncs the standalone top-level Safehouse Wardrobe tabs (`Body Studio`, `Mandy and Vicki`)
+/// and the native `Outfits -> Naked` option (all auto-yielding when external `vi_body.dll` or
+/// `bbc_mods.dll` is installed).
+pub fn sync_standalone_tabs(
+    bs_entries: &[NativeEntry],
+    mv_entries: &[NativeEntry],
+    show_naked: bool,
+) {
+    set_label(TXT_TAB_BS, "Body Studio");
+    set_label(TXT_TAB_MV, "Mandy and Vicki");
+    set_label(TXT_OUTFIT_NAKED, "Naked");
+
+    let bs_n = bs_entries.len().min(MAX_FLAT_TAB_LEAVES);
+    for (li, e) in bs_entries.iter().take(bs_n).enumerate() {
+        set_label(bs_row_hash(li, false), e.label());
+        set_label(bs_row_hash(li, true), e.label());
+        set_label(leaf_hash(CAT_IDX_BS, li), e.label());
+    }
+    CAT_LEAF_COUNTS[CAT_IDX_BS].store(bs_n as u32, Ordering::Release);
+    SHOW_BS_TAB.store(bs_n > 0, Ordering::Release);
+
+    let mv_n = mv_entries.len().min(MAX_FLAT_TAB_LEAVES);
+    for (li, e) in mv_entries.iter().take(mv_n).enumerate() {
+        set_label(leaf_hash(CAT_IDX_MV, li), e.label());
+    }
+    CAT_LEAF_COUNTS[CAT_IDX_MV].store(mv_n as u32, Ordering::Release);
+    SHOW_MV_TAB.store(mv_n > 0, Ordering::Release);
+
+    SHOW_NAKED_OUTFIT.store(show_naked, Ordering::Release);
+    update_injected_counts(CAT_COUNT.load(Ordering::Acquire) as usize);
 }
 
 /// Polls and takes the next ready command (draining lifecycle open/exit/tab-enter events and
@@ -557,6 +896,15 @@ pub fn poll_command(now_ms: u64) -> Option<PendingCommand> {
     }
     if WARDROBE_EXITED_PENDING.swap(false, Ordering::AcqRel) {
         return Some(PendingCommand::WardrobeExited);
+    }
+    if NAKED_PENDING.swap(false, Ordering::AcqRel) {
+        return Some(PendingCommand::EquipNaked);
+    }
+    let bs_step = BS_STEP_PENDING.swap(0, Ordering::AcqRel);
+    if bs_step != 0 {
+        let row = (bs_step >> 8) as usize;
+        let right = (bs_step & 0xFF) == 2;
+        return Some(PendingCommand::BodyStudioStep { row, right });
     }
     if COMMIT_PENDING.swap(false, Ordering::AcqRel) {
         let (cat, idx) = unpack_idx(COMMIT_IDX.load(Ordering::Acquire));
@@ -597,61 +945,90 @@ fn post_restore(at_ms: u64) {
     RESTORE_PENDING.store(true, Ordering::Release);
 }
 
-/// Coexistence-safe tab visibility splice: adds or removes ONLY `TXT_TAB_AM` (`AM_TAB_NODE_PTR`)
-/// from `NODE_WARDROBE.kids`, preserving any external mod tabs (`Body Studio`, `Mandy and Vicki`)
-/// appended before or after ours.
+/// Coexistence-safe child splice helper: adds or removes ONLY `target_hash` (`node_ptr`) from
+/// `parent_ptr.kids`, preserving every vanilla and external mod tab/outfit!
+unsafe fn splice_child_node(parent_ptr: usize, target_hash: u32, node_ptr: usize, show: bool) {
+    if parent_ptr < 0x1_0000 {
+        return;
+    }
+    let parent = &mut *(parent_ptr as *mut CatalogNode);
+    let n = (parent.num_kids as usize).min(64);
+    if parent.kids.is_null() {
+        return;
+    }
+    let slice = core::slice::from_raw_parts_mut(parent.kids, n);
+    let pos = slice
+        .iter()
+        .position(|&p| !p.is_null() && (*p).hash == target_hash);
+    if show {
+        if pos.is_some() || node_ptr < 0x1_0000 {
+            return;
+        }
+        let mut next = Vec::with_capacity(n + 1);
+        next.extend_from_slice(slice);
+        next.push(node_ptr as *mut CatalogNode);
+        let new_len = next.len() as u16;
+        let leaked = alloc::boxed::Box::leak(next.into_boxed_slice());
+        parent.kids = leaked.as_mut_ptr();
+        parent.cap_kids = new_len;
+        parent.num_kids = new_len;
+    } else if let Some(i) = pos {
+        for k in i..(n - 1) {
+            slice[k] = slice[k + 1];
+        }
+        parent.num_kids = (n - 1) as u16;
+    }
+}
+
+/// Coexistence-safe tab visibility splice: adds or removes ONLY our disjoint `0xA99E_3000..3003`
+/// nodes (`Body Studio`, `Mandy and Vicki`, `Appearance Menu`, and `Outfits -> Naked`), preserving
+/// any external mod tabs appended before or after ours.
 fn set_tab_visibility(show: bool) {
     if !TREE_INJECTED.load(Ordering::Acquire) {
         return;
     }
     let wn_ptr = WARDROBE_NODE_PTR.load(Ordering::Acquire);
-    let tab_ptr = AM_TAB_NODE_PTR.load(Ordering::Acquire) as *mut CatalogNode;
-    if wn_ptr < 0x1_0000 || (tab_ptr as usize) < 0x1_0000 {
+    if wn_ptr < 0x1_0000 {
         return;
     }
-    // SAFETY: `wn_ptr` is the verified live `NODE_WARDROBE` `CatalogNode`; we only read existing
-    // pointers in `[0..num_kids]` and either shift in-place (on hide) or replace `kids` with a
-    // leaked `Box<[*mut CatalogNode]>` containing every existing tab plus `tab_ptr` (on show).
+    let catalog = LAST_WARDROBE_CAT.load(Ordering::Acquire);
+    let show_bs = show && SHOW_BS_TAB.load(Ordering::Acquire);
+    let show_mv = show && SHOW_MV_TAB.load(Ordering::Acquire) && catalog == CAT_WARDROBE;
+    let show_am = show && CAT_COUNT.load(Ordering::Acquire) > 0;
+    let show_naked = show && SHOW_NAKED_OUTFIT.load(Ordering::Acquire);
+
+    // SAFETY: `wn_ptr` and `OUTFITS_NODE_PTR` are verified live `CatalogNode`s.
     unsafe {
-        let wn = &mut *(wn_ptr as *mut CatalogNode);
-        let n = (wn.num_kids as usize).min(64);
-        if wn.kids.is_null() {
-            return;
-        }
-        let slice = core::slice::from_raw_parts_mut(wn.kids, n);
-        let pos = slice
-            .iter()
-            .position(|&p| !p.is_null() && (*p).hash == TXT_TAB_AM);
-        if show {
-            if let Some(i) = pos {
-                AM_TAB_IDX.store(i as u32, Ordering::Release);
-                TOTAL_TABS.store(n as u32, Ordering::Release);
-                return;
-            }
-            let mut next = Vec::with_capacity(n + 1);
-            next.extend_from_slice(slice);
-            let idx = next.len() as u32;
-            next.push(tab_ptr);
-            let new_len = next.len() as u16;
-            let leaked = alloc::boxed::Box::leak(next.into_boxed_slice());
-            wn.kids = leaked.as_mut_ptr();
-            wn.cap_kids = new_len;
-            wn.num_kids = new_len;
-            AM_TAB_IDX.store(idx, Ordering::Release);
-            TOTAL_TABS.store(u32::from(new_len), Ordering::Release);
-        } else if let Some(i) = pos {
-            for k in i..(n - 1) {
-                slice[k] = slice[k + 1];
-            }
-            wn.num_kids = (n - 1) as u16;
-            AM_TAB_IDX.store(u32::MAX, Ordering::Release);
-            TOTAL_TABS.store((n - 1) as u32, Ordering::Release);
-        }
+        splice_child_node(
+            wn_ptr,
+            TXT_TAB_BS,
+            BS_TAB_NODE_PTR.load(Ordering::Acquire),
+            show_bs,
+        );
+        splice_child_node(
+            wn_ptr,
+            TXT_TAB_MV,
+            MV_TAB_NODE_PTR.load(Ordering::Acquire),
+            show_mv,
+        );
+        splice_child_node(
+            wn_ptr,
+            TXT_TAB_AM,
+            AM_TAB_NODE_PTR.load(Ordering::Acquire),
+            show_am,
+        );
+        splice_child_node(
+            OUTFITS_NODE_PTR.load(Ordering::Acquire),
+            TXT_OUTFIT_NAKED,
+            NAKED_NODE_PTR.load(Ordering::Acquire),
+            show_naked,
+        );
     }
+    refresh_live_tab_indices();
 }
 
-/// Refreshes `AM_TAB_IDX` and `TOTAL_TABS` from the live `NODE_WARDROBE.kids` array (essential
-/// after chained external mods like `vi_body` / `undress-wardrobe` append their own tabs!).
+/// Refreshes `AM_TAB_IDX`, `BS_TAB_IDX`, `MV_TAB_IDX`, `OUTFITS_TAB_IDX`, `NAKED_OUTFIT_IDX`,
+/// and `TOTAL_TABS` from the live `NODE_WARDROBE.kids` & `NODE_OUTFITS.kids` arrays.
 fn refresh_live_tab_indices() {
     let wn_ptr = WARDROBE_NODE_PTR.load(Ordering::Acquire);
     if wn_ptr < 0x1_0000 {
@@ -665,23 +1042,55 @@ fn refresh_live_tab_indices() {
             return;
         }
         let slice = core::slice::from_raw_parts(wn.kids, n);
-        let pos = slice
-            .iter()
-            .position(|&p| !p.is_null() && (*p).hash == TXT_TAB_AM)
-            .map_or(u32::MAX, |i| i as u32);
-        AM_TAB_IDX.store(pos, Ordering::Release);
+        let mut am_pos = u32::MAX;
+        let mut bs_pos = u32::MAX;
+        let mut mv_pos = u32::MAX;
+        let mut outfits_pos = 0u32;
+        for (i, &p) in slice.iter().enumerate() {
+            if p.is_null() {
+                continue;
+            }
+            match (*p).hash {
+                TXT_TAB_AM => am_pos = i as u32,
+                TXT_TAB_BS => bs_pos = i as u32,
+                TXT_TAB_MV => mv_pos = i as u32,
+                0x0EBA_FD9B => outfits_pos = i as u32, // NODE_OUTFITS
+                _ => {}
+            }
+        }
+        AM_TAB_IDX.store(am_pos, Ordering::Release);
+        BS_TAB_IDX.store(bs_pos, Ordering::Release);
+        MV_TAB_IDX.store(mv_pos, Ordering::Release);
+        OUTFITS_TAB_IDX.store(outfits_pos, Ordering::Release);
         TOTAL_TABS.store(n as u32, Ordering::Release);
+
+        let on_ptr = OUTFITS_NODE_PTR.load(Ordering::Acquire);
+        let mut naked_pos = u32::MAX;
+        if on_ptr >= 0x1_0000 {
+            let on = &*(on_ptr as *const CatalogNode);
+            let on_n = (on.num_kids as usize).min(64);
+            if !on.kids.is_null() {
+                let oslice = core::slice::from_raw_parts(on.kids, on_n);
+                if let Some(pos) = oslice
+                    .iter()
+                    .position(|&p| !p.is_null() && (*p).hash == TXT_OUTFIT_NAKED)
+                {
+                    naked_pos = pos as u32;
+                }
+            }
+        }
+        NAKED_OUTFIT_IDX.store(naked_pos, Ordering::Release);
     }
 }
 
 fn update_injected_counts(cat_count: usize) {
     let tab_ptr = AM_TAB_NODE_PTR.load(Ordering::Acquire);
     if tab_ptr >= 0x1_0000 {
-        let clamped_cats = cat_count.min(MAX_CATS) as u16;
-        // SAFETY: `tab_ptr` and `CAT_NODE_PTRS[ci]` are our leaked static `CatalogNode`s with
-        // fixed capacities `MAX_CATS` and `MAX_LEAVES_PER_CAT`.
+        let clamped_cats = cat_count.min(MAX_AM_CATS) as u16;
+        // SAFETY: `tab_ptr`, `BS_TAB_NODE_PTR`, `MV_TAB_NODE_PTR`, and `CAT_NODE_PTRS[ci]` are
+        // our leaked static `CatalogNode`s with fixed capacities `MAX_AM_CATS` / `MAX_LEAVES_PER_CAT`.
         unsafe {
-            for ci in 0..MAX_CATS {
+            for ci in 0..MAX_AM_CATS {
                 let cp = CAT_NODE_PTRS[ci].load(Ordering::Acquire);
                 if cp >= 0x1_0000 {
                     let cn = &mut *(cp as *mut CatalogNode);
@@ -689,10 +1098,22 @@ fn update_injected_counts(cat_count: usize) {
                         .min(MAX_LEAVES_PER_CAT) as u16;
                 }
             }
+            let bs_ptr = BS_TAB_NODE_PTR.load(Ordering::Acquire);
+            if bs_ptr >= 0x1_0000 {
+                let bn = &mut *(bs_ptr as *mut CatalogNode);
+                bn.num_kids = (CAT_LEAF_COUNTS[CAT_IDX_BS].load(Ordering::Acquire) as usize)
+                    .min(MAX_LEAVES_PER_CAT) as u16;
+            }
+            let mv_ptr = MV_TAB_NODE_PTR.load(Ordering::Acquire);
+            if mv_ptr >= 0x1_0000 {
+                let mn = &mut *(mv_ptr as *mut CatalogNode);
+                mn.num_kids = (CAT_LEAF_COUNTS[CAT_IDX_MV].load(Ordering::Acquire) as usize)
+                    .min(MAX_LEAVES_PER_CAT) as u16;
+            }
             let tn = &mut *(tab_ptr as *mut CatalogNode);
             tn.num_kids = clamped_cats;
         }
-        set_tab_visibility(ENABLED.load(Ordering::Acquire) && clamped_cats > 0);
+        set_tab_visibility(ENABLED.load(Ordering::Acquire));
     }
 }
 
@@ -710,6 +1131,12 @@ pub fn shutdown() {
 
 // Catalog & SHOP_MENU event hashes shared by runtime hooks and state-machine unit tests.
 const CAT_WARDROBE: u32 = 0xD1F7_F979;
+const CAT_WARDROBE_JASON: u32 = 0x5843_69CB;
+
+#[inline]
+fn is_wardrobe_catalog(catalog: u32) -> bool {
+    catalog == CAT_WARDROBE || catalog == CAT_WARDROBE_JASON
+}
 const NODE_WARDROBE: u32 = 0x8B4A_FEEF;
 const CHAN_SHOP_MENU: u32 = 0x4CE0_2008;
 const EV_ITEM_FOCUSED: u32 = 0x9847_50E7;
@@ -767,14 +1194,29 @@ fn observe_text_lookup(hash: u32, now: u64) {
         return;
     }
     let am_idx = AM_TAB_IDX.load(Ordering::Acquire);
+    let bs_idx = BS_TAB_IDX.load(Ordering::Acquire);
+    let mv_idx = MV_TAB_IDX.load(Ordering::Acquire);
     let cur_tab = CUR_TAB.load(Ordering::Acquire);
-    let on_different_tab = am_idx != u32::MAX && cur_tab != am_idx;
+    let on_am = am_idx != u32::MAX && cur_tab == am_idx;
+    let on_bs = bs_idx != u32::MAX && cur_tab == bs_idx;
+    let on_mv = mv_idx != u32::MAX && cur_tab == mv_idx;
+    let on_different_tab = (am_idx != u32::MAX || bs_idx != u32::MAX || mv_idx != u32::MAX)
+        && !on_am
+        && !on_bs
+        && !on_mv;
 
     if let Some((ci, _li)) = decode_leaf_hash(hash) {
         if on_different_tab || !ON_AM_TAB.load(Ordering::Acquire) {
             // Never allow cached/background Scaleform text lookups from a previously visited
             // Appearance Menu submenu (e.g. `Height Scale`) to hijack sibling tabs like
-            // `Body Studio` (tab 7) or `Mandy and Vicki` (tab 8)!
+            // external `Body Studio` (tab 7) or `Mandy and Vicki` (tab 8)!
+            return;
+        }
+        // Flat top-level tabs (`Body Studio` = 14, `Mandy and Vicki` = 15) only match their own leaves.
+        if (on_bs && ci != CAT_IDX_BS)
+            || (on_mv && ci != CAT_IDX_MV)
+            || (on_am && ci >= MAX_AM_CATS)
+        {
             return;
         }
         let cat_u32 = ci as u32;
@@ -903,7 +1345,7 @@ fn observe_text_lookup(hash: u32, now: u64) {
 /// Core state transition for `GET_CATALOG_SUBCATEGORIES(catalog, path, flags)`.
 /// Returns `true` when the caller should re-sync live tab indices & visibility after `orig(...)`.
 fn handle_cat_subcats(catalog: u32, count: u32, elems: [u32; 3], now: u64, show: bool) -> bool {
-    if catalog == CAT_WARDROBE {
+    if is_wardrobe_catalog(catalog) {
         if count == 1 && elems[0] == NODE_WARDROBE {
             let was_in = IN_WARDROBE.swap(true, Ordering::AcqRel);
             TAB_BAR_VISIBLE.store(true, Ordering::Release);
@@ -956,24 +1398,57 @@ fn handle_cat_subcats(catalog: u32, count: u32, elems: [u32; 3], now: u64, show:
                 FOCUSED_IDX.store(0, Ordering::Release);
             }
         } else if count >= 3 && elems[0] == NODE_WARDROBE && elems[1] == TXT_TAB_AM {
-            // Enter category `ci` whenever the user recently pressed Select (even if `ON_AM_TAB`
-            // had drifted after switching from `Mandy and Vicki`) or `PENDING_DRILL_CAT` matches,
-            // while still ignoring background tab pre-scans where no Select occurred.
-            let last_sel = LAST_ANY_SELECT_MS
-                .load(Ordering::Acquire)
-                .max(LAST_CAT_SELECT_MS.load(Ordering::Acquire));
+            // Native catalog prefetches can arrive for several categories after a single
+            // click. An explicit selection owns the transition. Repeated reads of an open
+            // category must not reset focus or discard a pending preview either.
             if let Some(cat_idx) = decode_cat_hash(elems[2]) {
-                let pending_ok = PENDING_DRILL_CAT.load(Ordering::Acquire) == cat_idx as u32;
-                if pending_ok || now.saturating_sub(last_sel) <= 1500 {
-                    let prev = ACTIVE_CAT.swap(cat_idx as u32, Ordering::AcqRel);
+                let pending = PENDING_DRILL_CAT.load(Ordering::Acquire);
+                let last_sel = LAST_ANY_SELECT_MS.load(Ordering::Acquire)
+                    .max(LAST_CAT_SELECT_MS.load(Ordering::Acquire));
+                let recover = pending == u32::MAX
+                    && last_sel > LAST_BACK_MS.load(Ordering::Acquire)
+                    && last_sel > LAST_TAB_SWITCH_MS.load(Ordering::Acquire)
+                    && now.saturating_sub(last_sel) <= 1500;
+                if (pending == cat_idx as u32 || recover)
+                    && ACTIVE_CAT.compare_exchange(u32::MAX, cat_idx as u32, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
                     ON_AM_TAB.store(true, Ordering::Release);
                     PENDING_DRILL_CAT.store(u32::MAX, Ordering::Release);
                     TAB_BAR_VISIBLE.store(false, Ordering::Release);
                     FOCUSED_IDX.store(0, Ordering::Release);
                     PREVIEW_DIRTY.store(false, Ordering::Release);
-                    if prev != cat_idx as u32 {
-                        ENTERED_CAT_AT_MS.store(now, Ordering::Release);
-                    }
+                    ENTERED_CAT_AT_MS.store(now, Ordering::Release);
+                }
+            }
+        } else if count == 2 && elems[0] == NODE_WARDROBE && (elems[1] == TXT_TAB_BS || elems[1] == TXT_TAB_MV) {
+            // Flat 1-level top-level tab (`Body Studio` or `Mandy and Vicki`): leaves are directly
+            // under the tab, and the top tab bar stays visible so RB/LB continue switching tabs!
+            let last_sw = LAST_TAB_SWITCH_MS.load(Ordering::Acquire);
+            let target_tab = if elems[1] == TXT_TAB_BS {
+                BS_TAB_IDX.load(Ordering::Acquire)
+            } else {
+                MV_TAB_IDX.load(Ordering::Acquire)
+            };
+            let target_cat = if elems[1] == TXT_TAB_BS {
+                CAT_IDX_BS as u32
+            } else {
+                CAT_IDX_MV as u32
+            };
+            if show
+                && IN_WARDROBE.load(Ordering::Acquire)
+                && (now.saturating_sub(last_sw) <= 1000
+                    || (target_tab != u32::MAX && CUR_TAB.load(Ordering::Acquire) == target_tab))
+            {
+                if target_tab != u32::MAX {
+                    CUR_TAB.store(target_tab, Ordering::Release);
+                }
+                TAB_BAR_VISIBLE.store(true, Ordering::Release);
+                ON_AM_TAB.store(true, Ordering::Release);
+                if ACTIVE_CAT.swap(target_cat, Ordering::AcqRel) != target_cat {
+                    PENDING_DRILL_CAT.store(u32::MAX, Ordering::Release);
+                    FOCUSED_IDX.store(0, Ordering::Release);
+                    PREVIEW_DIRTY.store(false, Ordering::Release);
+                    ENTERED_CAT_AT_MS.store(now, Ordering::Release);
                 }
             }
         } else if count >= 2 && elems[0] == NODE_WARDROBE && elems[1] != TXT_TAB_AM {
@@ -1024,10 +1499,12 @@ fn handle_shop_menu_event(ev: [u32; 6], now: u64, refresh_tabs: impl FnOnce()) -
         LAST_TAB_SWITCH_MS.store(now, Ordering::Release);
         refresh_tabs();
         let am_idx = AM_TAB_IDX.load(Ordering::Acquire);
+        let bs_idx = BS_TAB_IDX.load(Ordering::Acquire);
+        let mv_idx = MV_TAB_IDX.load(Ordering::Acquire);
         TAB_BAR_VISIBLE.store(true, Ordering::Release);
         CUR_TAB.store(ev[1], Ordering::Release);
-        if am_idx != u32::MAX && IN_WARDROBE.load(Ordering::Acquire) {
-            if ev[1] == am_idx {
+        if IN_WARDROBE.load(Ordering::Acquire) {
+            if am_idx != u32::MAX && ev[1] == am_idx {
                 if !ON_AM_TAB.swap(true, Ordering::AcqRel) {
                     AM_TAB_ENTERED_PENDING.store(true, Ordering::Release);
                 }
@@ -1035,8 +1512,29 @@ fn handle_shop_menu_event(ev: [u32; 6], now: u64, refresh_tabs: impl FnOnce()) -
                 PENDING_DRILL_CAT.store(u32::MAX, Ordering::Release);
                 LAST_LEAF_RENDER_CAT.store(u32::MAX, Ordering::Release);
                 FOCUSED_IDX.store(0, Ordering::Release);
+            } else if bs_idx != u32::MAX && ev[1] == bs_idx {
+                if PREVIEW_DIRTY.swap(false, Ordering::AcqRel) {
+                    post_restore(now.saturating_add(100));
+                }
+                ON_AM_TAB.store(true, Ordering::Release);
+                ACTIVE_CAT.store(CAT_IDX_BS as u32, Ordering::Release);
+                PENDING_DRILL_CAT.store(u32::MAX, Ordering::Release);
+                LAST_LEAF_RENDER_CAT.store(u32::MAX, Ordering::Release);
+                FOCUSED_IDX.store(0, Ordering::Release);
+                ENTERED_CAT_AT_MS.store(now, Ordering::Release);
+            } else if mv_idx != u32::MAX && ev[1] == mv_idx {
+                if PREVIEW_DIRTY.swap(false, Ordering::AcqRel) {
+                    post_restore(now.saturating_add(100));
+                }
+                ON_AM_TAB.store(true, Ordering::Release);
+                ACTIVE_CAT.store(CAT_IDX_MV as u32, Ordering::Release);
+                PENDING_DRILL_CAT.store(u32::MAX, Ordering::Release);
+                LAST_LEAF_RENDER_CAT.store(u32::MAX, Ordering::Release);
+                FOCUSED_IDX.store(0, Ordering::Release);
+                ENTERED_CAT_AT_MS.store(now, Ordering::Release);
             } else {
                 leave_am_tab_at(true, now);
+                OUTFITS_FOCUSED_IDX.store(0, Ordering::Release);
             }
         }
         return false;
@@ -1045,17 +1543,24 @@ fn handle_shop_menu_event(ev: [u32; 6], now: u64, refresh_tabs: impl FnOnce()) -
     // 3. RB / LB tab switching.
     //    NOTE: Equipping an outfit inside `Outfits` (e.g. `vi_body` `Naked`) auto-returns to the
     //    top-level tab bar WITHOUT sending a Back event, leaving `TAB_BAR_VISIBLE == false` if we
-    //    gated RB/LB on it! Whenever we are NOT inside an Appearance Menu leaf submenu
-    //    (`ACTIVE_CAT == u32::MAX`), GTA VI firing `EV_TAB_NEXT`/`EV_TAB_PREV` guarantees the tab
-    //    bar is active — always advance `CUR_TAB` so it never drifts and leaks Select to borrowed refs!
+    //    gated RB/LB on it! Whenever we are NOT drilled into a 2-level Appearance Menu submenu
+    //    (`ACTIVE_CAT == u32::MAX` or on a flat 1-level tab `Body Studio` / `Mandy and Vicki`),
+    //    GTA VI firing `EV_TAB_NEXT`/`EV_TAB_PREV` guarantees the tab bar is active — always
+    //    advance `CUR_TAB` so it never drifts and leaks Select to borrowed refs!
     if matches!(ev[0], EV_TAB_NEXT | EV_TAB_PREV) {
         LAST_TAB_SWITCH_MS.store(now, Ordering::Release);
         refresh_tabs();
         let am_idx = AM_TAB_IDX.load(Ordering::Acquire);
+        let bs_idx = BS_TAB_IDX.load(Ordering::Acquire);
+        let mv_idx = MV_TAB_IDX.load(Ordering::Acquire);
         let total = TOTAL_TABS.load(Ordering::Acquire);
         let prev = CUR_TAB.load(Ordering::Acquire);
+        let cur_active = ACTIVE_CAT.load(Ordering::Acquire);
+        let tab_bar_can_switch = cur_active == u32::MAX
+            || cur_active == CAT_IDX_BS as u32
+            || cur_active == CAT_IDX_MV as u32;
         if IN_WARDROBE.load(Ordering::Acquire)
-            && ACTIVE_CAT.load(Ordering::Acquire) == u32::MAX
+            && tab_bar_can_switch
             && total > 1
             && prev < total
         {
@@ -1074,8 +1579,29 @@ fn handle_shop_menu_event(ev: [u32; 6], now: u64, refresh_tabs: impl FnOnce()) -
                 PENDING_DRILL_CAT.store(u32::MAX, Ordering::Release);
                 LAST_LEAF_RENDER_CAT.store(u32::MAX, Ordering::Release);
                 FOCUSED_IDX.store(0, Ordering::Release);
+            } else if bs_idx != u32::MAX && next == bs_idx {
+                if PREVIEW_DIRTY.swap(false, Ordering::AcqRel) {
+                    post_restore(now.saturating_add(100));
+                }
+                ON_AM_TAB.store(true, Ordering::Release);
+                ACTIVE_CAT.store(CAT_IDX_BS as u32, Ordering::Release);
+                PENDING_DRILL_CAT.store(u32::MAX, Ordering::Release);
+                LAST_LEAF_RENDER_CAT.store(u32::MAX, Ordering::Release);
+                FOCUSED_IDX.store(0, Ordering::Release);
+                ENTERED_CAT_AT_MS.store(now, Ordering::Release);
+            } else if mv_idx != u32::MAX && next == mv_idx {
+                if PREVIEW_DIRTY.swap(false, Ordering::AcqRel) {
+                    post_restore(now.saturating_add(100));
+                }
+                ON_AM_TAB.store(true, Ordering::Release);
+                ACTIVE_CAT.store(CAT_IDX_MV as u32, Ordering::Release);
+                PENDING_DRILL_CAT.store(u32::MAX, Ordering::Release);
+                LAST_LEAF_RENDER_CAT.store(u32::MAX, Ordering::Release);
+                FOCUSED_IDX.store(0, Ordering::Release);
+                ENTERED_CAT_AT_MS.store(now, Ordering::Release);
             } else {
                 leave_am_tab_at(true, now);
+                OUTFITS_FOCUSED_IDX.store(0, Ordering::Release);
             }
         }
         return false;
@@ -1089,6 +1615,31 @@ fn handle_shop_menu_event(ev: [u32; 6], now: u64, refresh_tabs: impl FnOnce()) -
             && (is_select_hk(ev[1]) || is_select_hk(ev[2])));
 
     if IN_WARDROBE.load(Ordering::Acquire) {
+        // Intercept our standalone `Outfits -> Naked` option cleanly before flagging external commit.
+        if !ON_AM_TAB.load(Ordering::Acquire)
+            && SHOW_NAKED_OUTFIT.load(Ordering::Acquire)
+            && TAB_BAR_VISIBLE.load(Ordering::Acquire)
+            && CUR_TAB.load(Ordering::Acquire) == OUTFITS_TAB_IDX.load(Ordering::Acquire)
+        {
+            if ev[0] == EV_ITEM_FOCUSED && ev[2] != TAB_GROUP_ID {
+                OUTFITS_FOCUSED_IDX.store(ev[1], Ordering::Release);
+            } else if is_select {
+                let naked_idx = NAKED_OUTFIT_IDX.load(Ordering::Acquire);
+                let idx = if ev[0] == EV_ITEM_SELECTED {
+                    ev[1]
+                } else {
+                    OUTFITS_FOCUSED_IDX.load(Ordering::Acquire)
+                };
+                if naked_idx != u32::MAX && idx == naked_idx {
+                    let since_sel = now.saturating_sub(LAST_SELECT_MS.load(Ordering::Acquire));
+                    if since_sel >= 160 {
+                        LAST_SELECT_MS.store(now, Ordering::Release);
+                        NAKED_PENDING.store(true, Ordering::Release);
+                    }
+                    return true;
+                }
+            }
+        }
         if is_back {
             LAST_BACK_MS.store(now, Ordering::Release);
             if !ON_AM_TAB.load(Ordering::Acquire) {
@@ -1098,9 +1649,9 @@ fn handle_shop_menu_event(ev: [u32; 6], now: u64, refresh_tabs: impl FnOnce()) -
         } else if is_select {
             LAST_ANY_SELECT_MS.store(now, Ordering::Release);
             if !ON_AM_TAB.load(Ordering::Acquire) {
-                // User selected something inside a non-AM Wardrobe tab (`Outfits -> Naked`,
-                // `Mandy and Vicki`, vanilla clothing, `Body Studio`): clear any earlier AM
-                // exit-preserve snapshot so exiting Wardrobe NEVER clobbers their latest choice!
+                // User selected something inside a non-AM Wardrobe tab (`Outfits`,
+                // external `Mandy and Vicki`, vanilla clothing, external `Body Studio`): clear any
+                // earlier AM exit-preserve snapshot so exiting Wardrobe NEVER clobbers their latest choice!
                 EXTERNAL_WARDROBE_COMMIT.store(true, Ordering::Release);
             }
         }
@@ -1160,15 +1711,21 @@ fn handle_shop_menu_event(ev: [u32; 6], now: u64, refresh_tabs: impl FnOnce()) -
                 }
             }
             _ if is_back => {
-                LAST_CLOSED_CAT.store(active_cat, Ordering::Release);
-                ACTIVE_CAT.store(u32::MAX, Ordering::Release);
-                PENDING_DRILL_CAT.store(u32::MAX, Ordering::Release);
-                LAST_LEAF_RENDER_CAT.store(u32::MAX, Ordering::Release);
-                TAB_BAR_VISIBLE.store(true, Ordering::Release);
-                FOCUSED_IDX.store(0, Ordering::Release);
-                AM_TAB_ENTERED_PENDING.store(true, Ordering::Release);
-                if PREVIEW_DIRTY.swap(false, Ordering::AcqRel) {
-                    post_restore(now.saturating_add(100));
+                if active_cat == CAT_IDX_BS as u32 || active_cat == CAT_IDX_MV as u32 {
+                    // Top-level 1-level flat tab (`Body Studio` or `Mandy and Vicki`):
+                    // Back exits the Wardrobe cleanly after restoring any uncommitted hover preview.
+                    leave_am_tab_at(true, now);
+                } else {
+                    LAST_CLOSED_CAT.store(active_cat, Ordering::Release);
+                    ACTIVE_CAT.store(u32::MAX, Ordering::Release);
+                    PENDING_DRILL_CAT.store(u32::MAX, Ordering::Release);
+                    LAST_LEAF_RENDER_CAT.store(u32::MAX, Ordering::Release);
+                    TAB_BAR_VISIBLE.store(true, Ordering::Release);
+                    FOCUSED_IDX.store(0, Ordering::Release);
+                    AM_TAB_ENTERED_PENDING.store(true, Ordering::Release);
+                    if PREVIEW_DIRTY.swap(false, Ordering::AcqRel) {
+                        post_restore(now.saturating_add(100));
+                    }
                 }
             }
             _ if is_select => {
@@ -1247,6 +1804,12 @@ mod runtime {
     const RVA_UI_PUSH_EVENT: u32 = 0x01B9_6760;
     const RVA_TEXT_LOOKUP: u32 = 0x0375_D280;
     const RVA_REQ_ADD: u32 = 0x01D8_E120;
+    const RVA_UI_EVENT: u32 = 0x056B_6B10;
+    const RVA_UI_REFRESH_FIELD: usize = 0x044D_1200;
+    const RVA_NATIVES_LOCK_FN: usize = 0x0000_4B40;
+    const RVA_NATIVES_UNLOCK_FN: usize = 0x04D9_DAB0;
+    const RVA_NATIVES_LOCK_OBJ: usize = 0x0AAD_44E0;
+    const PROLOGUE_UI_EVENT: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53];
 
     // 16-byte PIC prologue at `0x143E9B500` (all pushes + `sub rsp, 0x58`).
     const PROLOGUE_CAT_SUBCATS: &[u8] = &[
@@ -1282,6 +1845,72 @@ mod runtime {
     static ORIG_UI_PUSH_EVENT: AtomicUsize = AtomicUsize::new(0);
     static ORIG_TEXT_LOOKUP: AtomicUsize = AtomicUsize::new(0);
     static ORIG_REQ_ADD: AtomicUsize = AtomicUsize::new(0);
+    static IN_OUR_UI_REFRESH: AtomicBool = AtomicBool::new(false);
+
+    #[unsafe(no_mangle)]
+    static VIPER_AM_ORIG_UI_EVENT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn on_ui_event_cb(rdx: usize, r8: usize) {
+        if IN_OUR_UI_REFRESH.load(Ordering::Acquire) || !IN_WARDROBE.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(root_hash) = rd::<u32>(rdx).filter(|&h| h != 0) else {
+            return;
+        };
+        if let Some(h) = rd::<u32>(r8) {
+            if let Some(ri) = decode_bs_row_hash(h) {
+                BS_LIVE_FIELD_ADDR[ri].store(r8, Ordering::Release);
+                BS_LIVE_ROOT_HASH[ri].store(root_hash, Ordering::Release);
+            }
+        }
+    }
+
+    unsafe extern "C" {
+        fn viper_am_ui_event_stub();
+    }
+
+    core::arch::global_asm!(
+        ".p2align 4",
+        ".globl viper_am_ui_event_stub",
+        "viper_am_ui_event_stub:",
+        "push rcx", "push rdx", "push r8", "push r9", "push rax", "push r10", "push r11",
+        "sub rsp, 0x60",
+        "movups [rsp + 0x20], xmm0", "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2", "movups [rsp + 0x50], xmm3",
+        "mov rcx, rdx",
+        "mov rdx, r8",
+        "call {cb}",
+        "movups xmm0, [rsp + 0x20]", "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]", "movups xmm3, [rsp + 0x50]",
+        "add rsp, 0x60",
+        "pop r11", "pop r10", "pop rax", "pop r9", "pop r8", "pop rdx", "pop rcx",
+        "jmp qword ptr [rip + VIPER_AM_ORIG_UI_EVENT]",
+        cb = sym on_ui_event_cb,
+    );
+
+    pub(super) fn refresh_bs_live_row(idx: usize, new_hash: u32) {
+        let field_addr = BS_LIVE_FIELD_ADDR[idx].load(Ordering::Acquire);
+        let root_hash = BS_LIVE_ROOT_HASH[idx].load(Ordering::Acquire);
+        let base = hooks::game_base();
+        if base == 0 || !valid_ptr(field_addr) || root_hash == 0 {
+            return;
+        }
+        if rd::<u32>(field_addr).and_then(decode_bs_row_hash) != Some(idx) {
+            return;
+        }
+        IN_OUR_UI_REFRESH.store(true, Ordering::Release);
+        unsafe {
+            let lock: extern "win64" fn(usize) = core::mem::transmute(base + RVA_NATIVES_LOCK_FN);
+            let unlock: extern "win64" fn(usize) = core::mem::transmute(base + RVA_NATIVES_UNLOCK_FN);
+            let refresh_field: extern "win64" fn(u32, usize) =
+                core::mem::transmute(base + RVA_UI_REFRESH_FIELD);
+            lock(base + RVA_NATIVES_LOCK_OBJ);
+            (field_addr as *mut u32).write_unaligned(new_hash);
+            refresh_field(root_hash, field_addr);
+            unlock(base + RVA_NATIVES_LOCK_OBJ);
+        }
+        IN_OUR_UI_REFRESH.store(false, Ordering::Release);
+    }
 
     // Relay/trampoline bump allocator within `±2 GiB` of the game image (zero Windows imports!).
     const PAGE_LEN: usize = 0x1000;
@@ -1522,6 +2151,12 @@ mod runtime {
     /// and forwards all other hashes (including `bbc-mods`'s `0xBEBE_xxxx` and stock GTA VI strings)
     /// to the previous hook or stock trampoline.
     unsafe extern "win64" fn hook_text_lookup(ctx: usize, hash: u32, flag: u32) -> *const u8 {
+        if let Some(p) = crate::pause_mod_settings::lookup_text(hash) {
+            return p as *const u8;
+        }
+        if let Some(p) = crate::obody_gdl::lookup_text(hash) {
+            return p as *const u8;
+        }
         if (hash & TXT_NAMESPACE_MASK) == TXT_TAB_AM {
             observe_text_lookup(hash, sys::now_ms());
             let p = lookup_local_label(hash);
@@ -1538,19 +2173,34 @@ mod runtime {
         core::ptr::null()
     }
 
-    fn collect_item_refs(node_ptr: usize, depth: usize, out: &mut Vec<[u8; 0x18]>) {
-        if !valid_ptr(node_ptr) || depth > 5 || out.len() >= 48 {
+    const MAX_POOL: usize = 32;
+    const PER_TAB_BUDGET: usize = 8;
+
+    fn collect_worn_and_fallback_refs(
+        node_ptr: usize,
+        depth: usize,
+        tab_cap: usize,
+        prioritized: &mut Vec<[u8; 0x18]>,
+        fallback: &mut Vec<[u8; 0x18]>,
+    ) {
+        if !valid_ptr(node_ptr) || depth > 5 {
+            return;
+        }
+        if prioritized.len() >= 12 && fallback.len() >= tab_cap {
             return;
         }
         if let Some(items_ptr) = rd::<usize>(node_ptr + 0x28).filter(|&p| valid_ptr(p)) {
             let num_items = rd::<u16>(node_ptr + 0x30).unwrap_or(0) as usize;
-            for i in 0..num_items.min(8) {
-                if out.len() >= 48 {
-                    break;
-                }
+            for i in 0..num_items.min(64) {
                 if let Some(raw) = rd::<[u8; 0x18]>(items_ptr + i * 0x18) {
-                    if !out.contains(&raw) {
-                        out.push(raw);
+                    let h0 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    let h1 = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                    if (is_worn_hash(h0) || is_worn_hash(h1)) && prioritized.len() < 12 {
+                        if !prioritized.contains(&raw) {
+                            prioritized.push(raw);
+                        }
+                    } else if fallback.len() < tab_cap && !fallback.contains(&raw) {
+                        fallback.push(raw);
                     }
                 }
             }
@@ -1559,7 +2209,7 @@ mod runtime {
             let num_kids = rd::<u16>(node_ptr + 0x20).unwrap_or(0) as usize;
             for i in 0..num_kids.min(64) {
                 if let Some(child) = rd::<usize>(kids_ptr + i * 8) {
-                    collect_item_refs(child, depth + 1, out);
+                    collect_worn_and_fallback_refs(child, depth + 1, tab_cap, prioritized, fallback);
                 }
             }
         }
@@ -1602,9 +2252,20 @@ mod runtime {
         None
     }
 
-    fn sync_wardrobe_tree(show_tab: bool) {
-        if TREE_INJECTED.load(Ordering::Acquire) {
-            set_tab_visibility(show_tab && CAT_COUNT.load(Ordering::Acquire) > 0);
+    fn sync_wardrobe_tree_for(catalog: u32, show_tab: bool) {
+        let slot = if catalog == CAT_WARDROBE_JASON { 1usize } else { 0usize };
+        if CAT_SLOT_INJECTED[slot].load(Ordering::Acquire) {
+            // Already injected this catalog once — just point active pointers at its slot and
+            // refresh tab indices without ever re-allocating or mutating `kids` mid-frame!
+            LAST_WARDROBE_CAT.store(catalog, Ordering::Release);
+            WARDROBE_NODE_PTR.store(CAT_SLOT_WN[slot].load(Ordering::Acquire), Ordering::Release);
+            AM_TAB_NODE_PTR.store(CAT_SLOT_AM[slot].load(Ordering::Acquire), Ordering::Release);
+            BS_TAB_NODE_PTR.store(CAT_SLOT_BS[slot].load(Ordering::Acquire), Ordering::Release);
+            MV_TAB_NODE_PTR.store(CAT_SLOT_MV[slot].load(Ordering::Acquire), Ordering::Release);
+            OUTFITS_NODE_PTR.store(CAT_SLOT_OUTFITS[slot].load(Ordering::Acquire), Ordering::Release);
+            NAKED_NODE_PTR.store(CAT_SLOT_NAKED[slot].load(Ordering::Acquire), Ordering::Release);
+            TREE_INJECTED.store(true, Ordering::Release);
+            set_tab_visibility(show_tab);
             return;
         }
         let base = hooks::game_base();
@@ -1624,8 +2285,9 @@ mod runtime {
         let root = unsafe {
             let f: extern "win64" fn(usize, u32, u32) -> usize =
                 core::mem::transmute(base + RVA_CAT_FIND_ROOT);
-            f(arr, u32::from(count), CAT_WARDROBE)
+            f(arr, u32::from(count), catalog)
         };
+        LAST_WARDROBE_CAT.store(catalog, Ordering::Release);
         if !valid_ptr(root) {
             return;
         }
@@ -1664,24 +2326,43 @@ mod runtime {
         let mut subcat_meta = FALLBACK_SUBCAT_META;
         let mut leaf_meta = FALLBACK_LEAF_META;
         let mut donor_tab = 0usize;
+        let mut outfits_ptr = 0usize;
+        let mut existing_am = 0usize;
+        let mut existing_bs = 0usize;
+        let mut existing_mv = 0usize;
         for i in 0..w_num as usize {
             if let Some(c) = rd::<usize>(w_kids + i * 8).filter(|&p| valid_ptr(p)) {
                 let h = rd::<u32>(c).unwrap_or(0);
-                if h == TXT_TAB_AM {
-                    WARDROBE_NODE_PTR.store(wardrobe_ptr, Ordering::Release);
-                    AM_TAB_NODE_PTR.store(c, Ordering::Release);
-                    TREE_INJECTED.store(true, Ordering::Release);
-                    refresh_live_tab_indices();
-                    return;
-                }
-                if h == NODE_TOPS {
+                if h == NODE_OUTFITS {
+                    outfits_ptr = c;
+                } else if h == TXT_TAB_AM {
+                    existing_am = c;
+                } else if h == TXT_TAB_BS {
+                    existing_bs = c;
+                } else if h == TXT_TAB_MV {
+                    existing_mv = c;
+                } else if h == NODE_TOPS {
                     donor_tab = c;
-                    break;
-                }
-                if donor_tab == 0 && rd::<u16>(c + 0x20).unwrap_or(0) > 0 {
+                } else if donor_tab == 0 && rd::<u16>(c + 0x20).unwrap_or(0) > 0 {
                     donor_tab = c;
                 }
             }
+        }
+        if existing_am != 0 {
+            WARDROBE_NODE_PTR.store(wardrobe_ptr, Ordering::Release);
+            AM_TAB_NODE_PTR.store(existing_am, Ordering::Release);
+            if existing_bs != 0 {
+                BS_TAB_NODE_PTR.store(existing_bs, Ordering::Release);
+            }
+            if existing_mv != 0 {
+                MV_TAB_NODE_PTR.store(existing_mv, Ordering::Release);
+            }
+            if outfits_ptr != 0 {
+                OUTFITS_NODE_PTR.store(outfits_ptr, Ordering::Release);
+            }
+            TREE_INJECTED.store(true, Ordering::Release);
+            set_tab_visibility(show_tab);
+            return;
         }
         if valid_ptr(donor_tab) {
             tab_meta = rd::<[u8; 13]>(donor_tab + 4).unwrap_or(FALLBACK_TAB_META);
@@ -1689,23 +2370,41 @@ mod runtime {
             leaf_meta = find_leaf_meta(donor_tab, 0).unwrap_or(FALLBACK_LEAF_META);
         }
 
-        // Borrow authentic `ItemRef`s strictly from vanilla non-Outfits tabs (never from
-        // `bbc-mods`'s `0xBEBE_xxxx` tabs or our own tab) so every synthetic leaf passes
-        // the wardrobe ownership check without forging hashes into savegames.
-        let mut pool: Vec<[u8; 0x18]> = Vec::new();
+        // Borrow authentic `ItemRef`s matching `vi_body::build_pool_and_leaf_meta`:
+        // 1) Prioritize currently worn items (100% guaranteed owned so GTA VI's SHOP_MENU NEVER
+        //    hides our tabs!),
+        // 2) Distribute fallback refs across ALL vanilla tabs (including Outfits as last resort)
+        //    with compact `MAX_POOL = 32` so total enumerated items stay well under SHOP_MENU limits!
+        let mut prioritized: Vec<[u8; 0x18]> = Vec::new();
+        let mut fallback: Vec<[u8; 0x18]> = Vec::new();
         for i in 0..w_num as usize {
             if let Some(child) = rd::<usize>(w_kids + i * 8).filter(|&p| valid_ptr(p)) {
                 let ch = rd::<u32>(child).unwrap_or(0);
                 if ch != NODE_OUTFITS
-                    && ch != TXT_TAB_AM
+                    && (ch & TXT_NAMESPACE_MASK) != TXT_TAB_AM
                     && (ch & 0xFFFF_0000) != 0xBEBE_0000
                 {
-                    collect_item_refs(child, 1, &mut pool);
+                    let tab_cap = (fallback.len() + PER_TAB_BUDGET).min(MAX_POOL);
+                    collect_worn_and_fallback_refs(child, 1, tab_cap, &mut prioritized, &mut fallback);
                 }
             }
         }
-        if pool.is_empty() {
-            collect_item_refs(wardrobe_ptr, 0, &mut pool);
+        if valid_ptr(outfits_ptr) {
+            let tab_cap = (fallback.len() + PER_TAB_BUDGET).min(MAX_POOL);
+            collect_worn_and_fallback_refs(outfits_ptr, 1, tab_cap, &mut prioritized, &mut fallback);
+        }
+        if prioritized.is_empty() && fallback.is_empty() {
+            collect_worn_and_fallback_refs(wardrobe_ptr, 0, MAX_POOL, &mut prioritized, &mut fallback);
+        }
+        let worn_hits = prioritized.len();
+        let mut pool = prioritized;
+        for r in fallback {
+            if pool.len() >= MAX_POOL {
+                break;
+            }
+            if !pool.contains(&r) {
+                pool.push(r);
+            }
         }
         if pool.is_empty() {
             return;
@@ -1714,11 +2413,7 @@ mod runtime {
         let pool_leaked: &'static mut [[u8; 0x18]] = Box::leak(pool.into_boxed_slice());
         let pool_ptr = pool_leaked.as_mut_ptr() as *mut u8;
 
-        // Build 2-level browsable tree under `TXT_TAB_AM`:
-        // `tab_node` -> `cat_nodes[0..MAX_CATS]` -> `leaf_nodes[ci][0..MAX_LEAVES_PER_CAT]`.
-        let mut cat_ptrs: Vec<*mut CatalogNode> = Vec::with_capacity(MAX_CATS);
-        let mut total_leaves = 0usize;
-        for ci in 0..MAX_CATS {
+        let build_leaf_ptr_array = |ci: usize| -> *mut *mut CatalogNode {
             let mut leaves: Vec<CatalogNode> = Vec::with_capacity(MAX_LEAVES_PER_CAT);
             for li in 0..MAX_LEAVES_PER_CAT {
                 leaves.push(CatalogNode {
@@ -1740,8 +2435,14 @@ mod runtime {
             for node in leaves_leaked.iter_mut() {
                 leaf_ptrs.push(node as *mut CatalogNode);
             }
-            let leaf_ptrs_leaked: &'static mut [*mut CatalogNode] =
-                Box::leak(leaf_ptrs.into_boxed_slice());
+            Box::leak(leaf_ptrs.into_boxed_slice()).as_mut_ptr()
+        };
+
+        // 1. Build 2-level browsable tree under `TXT_TAB_AM` (`0..MAX_AM_CATS`).
+        let mut cat_ptrs: Vec<*mut CatalogNode> = Vec::with_capacity(MAX_AM_CATS);
+        let mut total_leaves = 0usize;
+        for ci in 0..MAX_AM_CATS {
+            let leaf_ptrs_raw = build_leaf_ptr_array(ci);
             let leaf_count = (CAT_LEAF_COUNTS[ci].load(Ordering::Acquire) as usize)
                 .min(MAX_LEAVES_PER_CAT) as u16;
             total_leaves += usize::from(leaf_count);
@@ -1749,7 +2450,7 @@ mod runtime {
                 hash: cat_hash(ci),
                 meta: subcat_meta,
                 _pad0: [0; 7],
-                kids: leaf_ptrs_leaked.as_mut_ptr(),
+                kids: leaf_ptrs_raw,
                 num_kids: leaf_count,
                 cap_kids: MAX_LEAVES_PER_CAT as u16,
                 _pad1: 0,
@@ -1765,14 +2466,14 @@ mod runtime {
         let cat_ptrs_leaked: &'static mut [*mut CatalogNode] =
             Box::leak(cat_ptrs.into_boxed_slice());
 
-        let active_cats = (CAT_COUNT.load(Ordering::Acquire) as usize).min(MAX_CATS) as u16;
+        let active_cats = (CAT_COUNT.load(Ordering::Acquire) as usize).min(MAX_AM_CATS) as u16;
         let tab_node: &'static mut CatalogNode = Box::leak(Box::new(CatalogNode {
             hash: TXT_TAB_AM,
             meta: tab_meta,
             _pad0: [0; 7],
             kids: cat_ptrs_leaked.as_mut_ptr(),
             num_kids: active_cats,
-            cap_kids: MAX_CATS as u16,
+            cap_kids: MAX_AM_CATS as u16,
             _pad1: 0,
             items: core::ptr::null_mut(),
             num_items: 0,
@@ -1781,22 +2482,124 @@ mod runtime {
         }));
         let tab_node_ptr = tab_node as *mut CatalogNode;
 
+        // 2. Build flat 1-level top-level `Body Studio` tab (`TXT_TAB_BS`, `CAT_IDX_BS`) using
+        //    1:1 `VICBBE` ping-pong label hashes (`TXT_BS_ROW_A + i` <-> `TXT_BS_ROW_B + i`) so
+        //    Left/Right slider adjustments redraw `[====----] +50%` live on screen at 60 FPS!
+        let mut bs_leaves: Vec<CatalogNode> = Vec::with_capacity(MAX_FLAT_TAB_LEAVES);
+        for li in 0..MAX_FLAT_TAB_LEAVES {
+            bs_leaves.push(CatalogNode {
+                hash: bs_row_hash(li, BS_ROW_PARITY[li].load(Ordering::Acquire)),
+                meta: leaf_meta,
+                _pad0: [0; 7],
+                kids: core::ptr::null_mut(),
+                num_kids: 0,
+                cap_kids: 0,
+                _pad1: 0,
+                items: pool_ptr,
+                num_items: pool_len,
+                cap_items: pool_len,
+                _pad2: 0,
+            });
+        }
+        let bs_leaves_leaked: &'static mut [CatalogNode] = Box::leak(bs_leaves.into_boxed_slice());
+        let mut bs_leaf_ptrs_vec: Vec<*mut CatalogNode> = Vec::with_capacity(MAX_FLAT_TAB_LEAVES);
+        for (li, node) in bs_leaves_leaked.iter_mut().enumerate() {
+            let p = node as *mut CatalogNode;
+            BS_LEAF_NODE_PTRS[slot][li].store(p as usize, Ordering::Release);
+            bs_leaf_ptrs_vec.push(p);
+        }
+        let bs_leaf_ptrs = Box::leak(bs_leaf_ptrs_vec.into_boxed_slice()).as_mut_ptr();
+        let bs_count = (CAT_LEAF_COUNTS[CAT_IDX_BS].load(Ordering::Acquire) as usize)
+            .min(MAX_FLAT_TAB_LEAVES) as u16;
+        let bs_tab_node: &'static mut CatalogNode = Box::leak(Box::new(CatalogNode {
+            hash: TXT_TAB_BS,
+            meta: tab_meta,
+            _pad0: [0; 7],
+            kids: bs_leaf_ptrs,
+            num_kids: bs_count,
+            cap_kids: MAX_FLAT_TAB_LEAVES as u16,
+            _pad1: 0,
+            items: core::ptr::null_mut(),
+            num_items: 0,
+            cap_items: 0,
+            _pad2: 0,
+        }));
+        let bs_tab_ptr = bs_tab_node as *mut CatalogNode;
+
+        // 3. Build flat 1-level top-level `Mandy and Vicki` tab (`TXT_TAB_MV`, `CAT_IDX_MV`).
+        let mv_leaf_ptrs = build_leaf_ptr_array(CAT_IDX_MV);
+        let mv_count = (CAT_LEAF_COUNTS[CAT_IDX_MV].load(Ordering::Acquire) as usize)
+            .min(MAX_LEAVES_PER_CAT) as u16;
+        let mv_tab_node: &'static mut CatalogNode = Box::leak(Box::new(CatalogNode {
+            hash: TXT_TAB_MV,
+            meta: tab_meta,
+            _pad0: [0; 7],
+            kids: mv_leaf_ptrs,
+            num_kids: mv_count,
+            cap_kids: MAX_LEAVES_PER_CAT as u16,
+            _pad1: 0,
+            items: core::ptr::null_mut(),
+            num_items: 0,
+            cap_items: 0,
+            _pad2: 0,
+        }));
+        let mv_tab_ptr = mv_tab_node as *mut CatalogNode;
+
+        // 4. Build native `Outfits -> Naked` leaf node (`TXT_OUTFIT_NAKED`), cloning authentic
+        //    metadata from `NODE_OUTFITS`'s first child when available.
+        let mut outfits_leaf_meta = leaf_meta;
+        if valid_ptr(outfits_ptr) {
+            if let Some(m) = find_leaf_meta(outfits_ptr, 0) {
+                outfits_leaf_meta = m;
+            }
+        }
+        let naked_node: &'static mut CatalogNode = Box::leak(Box::new(CatalogNode {
+            hash: TXT_OUTFIT_NAKED,
+            meta: outfits_leaf_meta,
+            _pad0: [0; 7],
+            kids: core::ptr::null_mut(),
+            num_kids: 0,
+            cap_kids: 0,
+            _pad1: 0,
+            items: pool_ptr,
+            num_items: pool_len,
+            cap_items: pool_len,
+            _pad2: 0,
+        }));
+        let naked_node_ptr = naked_node as *mut CatalogNode;
+
         WARDROBE_NODE_PTR.store(wardrobe_ptr, Ordering::Release);
         AM_TAB_NODE_PTR.store(tab_node_ptr as usize, Ordering::Release);
+        BS_TAB_NODE_PTR.store(bs_tab_ptr as usize, Ordering::Release);
+        MV_TAB_NODE_PTR.store(mv_tab_ptr as usize, Ordering::Release);
+        OUTFITS_NODE_PTR.store(outfits_ptr, Ordering::Release);
+        NAKED_NODE_PTR.store(naked_node_ptr as usize, Ordering::Release);
+        CAT_SLOT_WN[slot].store(wardrobe_ptr, Ordering::Release);
+        CAT_SLOT_AM[slot].store(tab_node_ptr as usize, Ordering::Release);
+        CAT_SLOT_BS[slot].store(bs_tab_ptr as usize, Ordering::Release);
+        CAT_SLOT_MV[slot].store(mv_tab_ptr as usize, Ordering::Release);
+        CAT_SLOT_OUTFITS[slot].store(outfits_ptr, Ordering::Release);
+        CAT_SLOT_NAKED[slot].store(naked_node_ptr as usize, Ordering::Release);
+        CAT_SLOT_INJECTED[slot].store(true, Ordering::Release);
         TREE_INJECTED.store(true, Ordering::Release);
 
-        let visible = show_tab && active_cats > 0;
-        if visible {
-            set_tab_visibility(true);
-        } else {
-            refresh_live_tab_indices();
+        set_tab_visibility(show_tab);
+        let bs_i = BS_TAB_IDX.load(Ordering::Relaxed);
+        let mv_i = MV_TAB_IDX.load(Ordering::Relaxed);
+        let am_i = AM_TAB_IDX.load(Ordering::Relaxed);
+        let nk_i = NAKED_OUTFIT_IDX.load(Ordering::Relaxed);
+        let tot = TOTAL_TABS.load(Ordering::Relaxed);
+        let sig = (u64::from(catalog) << 32)
+            ^ (u64::from(bs_i & 0xFF) << 24)
+            ^ (u64::from(mv_i & 0xFF) << 16)
+            ^ (u64::from(am_i & 0xFF) << 8)
+            ^ u64::from(tot & 0xFF);
+        if LAST_LOGGED_INJECT_SIG.swap(sig, Ordering::AcqRel) != sig {
+            viper::log!(
+                "wardrobe_native: injected Wardrobe tabs (catalog=0x{catalog:08X}, BodyStudio_tab={bs_i}, MandyVicki_tab={mv_i}, AppearanceMenu_tab={am_i}, OutfitsNaked_idx={nk_i}, total_tabs={tot}, am_cats={active_cats}, am_entries={total_leaves}, bs_entries={bs_count}, mv_entries={mv_count}, pool={pool_len}, worn_hits={worn_hits}, chained={})",
+                CHAINED.load(Ordering::Relaxed),
+            );
         }
-        viper::log!(
-            "wardrobe_native: injected 'Appearance Menu' tab into safehouse Wardrobe ({active_cats} categories, {total_leaves} entries, {pool_len} borrowed refs, tab_idx={}, total_tabs={}, chained={}, shown={visible})",
-            AM_TAB_IDX.load(Ordering::Relaxed),
-            TOTAL_TABS.load(Ordering::Relaxed),
-            CHAINED.load(Ordering::Relaxed),
-        );
     }
 
     fn read_path(path_arr: usize) -> (u32, [u32; 3]) {
@@ -1816,8 +2619,8 @@ mod runtime {
 
     unsafe extern "win64" fn hook_cat_subcats(catalog: u32, path_arr: usize, flags: u32) -> usize {
         let show = ENABLED.load(Ordering::Acquire);
-        let (count, elems) = if catalog == CAT_WARDROBE {
-            sync_wardrobe_tree(show);
+        let (count, elems) = if is_wardrobe_catalog(catalog) {
+            sync_wardrobe_tree_for(catalog, show);
             read_path(path_arr)
         } else {
             (0, [0; 3])
@@ -1829,9 +2632,9 @@ mod runtime {
             core::mem::transmute(ORIG_CAT_SUBCATS.load(Ordering::Acquire));
         let ret = orig(catalog, path_arr, flags);
         if resync_tabs {
-            // Re-ensure our tab stays spliced cleanly even if a downstream chained mod rewrote
-            // `NODE_WARDROBE.num_kids`, then refresh live `AM_TAB_IDX` & `TOTAL_TABS`.
-            if show && CAT_COUNT.load(Ordering::Acquire) > 0 {
+            // Re-ensure our tabs & `Outfits -> Naked` stay spliced cleanly even if a downstream
+            // chained mod rewrote `NODE_WARDROBE.num_kids`, then refresh live tab indices.
+            if show {
                 set_tab_visibility(true);
             }
             refresh_live_tab_indices();
@@ -1844,6 +2647,16 @@ mod runtime {
         channel: u32,
         ev_ptr: *const [u32; 6],
     ) {
+        if (channel == crate::obody_gdl::GENERIC_DYNAMIC_LIST_APP_HASH
+            || channel == crate::obody_gdl::GDL_ALT_CHANNEL_HASH)
+            && valid_ptr(ev_ptr as usize)
+        {
+            if let Some(ev) = rd::<[u32; 6]>(ev_ptr as usize) {
+                if crate::obody_gdl::on_gdl_push_event(ev) {
+                    return;
+                }
+            }
+        }
         if channel == CHAN_SHOP_MENU && valid_ptr(ev_ptr as usize) {
             if let Some(ev) = rd::<[u32; 6]>(ev_ptr as usize) {
                 if handle_shop_menu_event(ev, sys::now_ms(), refresh_live_tab_indices) {
@@ -1875,6 +2688,9 @@ mod runtime {
     pub fn install(enabled: bool) {
         ENABLED.store(enabled, Ordering::Release);
         set_label(TXT_TAB_AM, "Appearance Menu");
+        set_label(TXT_TAB_BS, "Body Studio");
+        set_label(TXT_TAB_MV, "Mandy and Vicki");
+        set_label(TXT_OUTFIT_NAKED, "Naked");
         let base = hooks::game_base();
         let size = hooks::game_size();
         if base == 0 {
@@ -1990,8 +2806,22 @@ mod runtime {
             }
         };
 
+        let m_ui_ev = match unsafe {
+            detour_or_chain(
+                base,
+                size,
+                RVA_UI_EVENT,
+                PROLOGUE_UI_EVENT,
+                viper_am_ui_event_stub as *const () as usize,
+                &VIPER_AM_ORIG_UI_EVENT,
+            )
+        } {
+            Ok(m) => m,
+            Err(_) => "off",
+        };
+
         viper::log!(
-            "wardrobe_native: safehouse Wardrobe integration active (tab=0x{TXT_TAB_AM:08X}, text={m_text}, push={m_push}, subcats={m_sub}, req_add={m_req}, external_coexist={any_external}, enabled={enabled})"
+            "wardrobe_native: safehouse Wardrobe integration active (tab=0x{TXT_TAB_AM:08X}, text={m_text}, push={m_push}, subcats={m_sub}, req_add={m_req}, ui_ev={m_ui_ev}, external_coexist={any_external}, enabled={enabled})"
         );
     }
 }
@@ -2003,6 +2833,9 @@ mod runtime {
     pub fn install(enabled: bool) {
         ENABLED.store(enabled, Ordering::Release);
         set_label(TXT_TAB_AM, "Appearance Menu");
+        set_label(TXT_TAB_BS, "Body Studio");
+        set_label(TXT_TAB_MV, "Mandy and Vicki");
+        set_label(TXT_OUTFIT_NAKED, "Naked");
     }
 }
 
@@ -2257,12 +3090,18 @@ mod tests {
         //     at t=3010 BEFORE drawing Height Scale (`leaf_hash(1, 0)` at t=3020)!
         //     `C_prev` (cat 2) MUST NEVER steal `ACTIVE_CAT` from `PENDING_DRILL_CAT` (cat 1)!
         assert!(!handle_shop_menu_event([EV_ITEM_SELECTED, 1, 0, 0, 0, 0], 3000, || {}));
+        // Catalog prefetches can report the same stale path before the new leaves appear.
+        handle_cat_subcats(CAT_WARDROBE, 3, [NODE_WARDROBE, TXT_TAB_AM, cat_hash(2)], 3005, true);
+        assert_eq!(PENDING_DRILL_CAT.load(Ordering::Acquire), 1);
+        assert_eq!(ACTIVE_CAT.load(Ordering::Acquire), u32::MAX);
         observe_text_lookup(leaf_hash(2, 0), 3010);
         observe_text_lookup(leaf_hash(2, 1), 3011);
         assert_eq!(ACTIVE_CAT.load(Ordering::Acquire), u32::MAX);
         assert_eq!(PENDING_DRILL_CAT.load(Ordering::Acquire), 1);
         observe_text_lookup(leaf_hash(1, 0), 3020);
         observe_text_lookup(leaf_hash(1, 1), 3021);
+        // A late prefetch must not replace the category confirmed by the rendered leaves.
+        handle_cat_subcats(CAT_WARDROBE, 3, [NODE_WARDROBE, TXT_TAB_AM, cat_hash(2)], 3025, true);
         assert!(ON_AM_TAB.load(Ordering::Acquire));
         assert_eq!(ACTIVE_CAT.load(Ordering::Acquire), 1);
 
@@ -2281,6 +3120,9 @@ mod tests {
         assert!(!handle_shop_menu_event([EV_ITEM_SELECTED, 0, HK_BACK_LO, 0, 0, 0], 4000, || {}));
         assert_eq!(ACTIVE_CAT.load(Ordering::Acquire), u32::MAX);
         assert_eq!(poll_command(4000), Some(PendingCommand::EnteredAmTab));
+        // A stale catalog path after Back cannot reopen the category using the last leaf click.
+        handle_cat_subcats(CAT_WARDROBE, 3, [NODE_WARDROBE, TXT_TAB_AM, cat_hash(1)], 4020, true);
+        assert_eq!(ACTIVE_CAT.load(Ordering::Acquire), u32::MAX);
         // Outgoing Scaleform leaf frame 33ms after Back MUST be ignored!
         observe_text_lookup(leaf_hash(1, 5), 4033);
         assert_eq!(ACTIVE_CAT.load(Ordering::Acquire), u32::MAX);
@@ -2345,5 +3187,82 @@ mod tests {
         assert!(!ON_AM_TAB.load(Ordering::Acquire));
         assert_eq!(ACTIVE_CAT.load(Ordering::Acquire), u32::MAX);
         assert!(TAB_BAR_VISIBLE.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn standalone_top_level_tabs_and_outfits_naked_dispatch_cleanly() {
+        ENABLED.store(true, Ordering::Release);
+        reset_session_state();
+        let bs = vec![NativeEntry::BodyPreset {
+            label: String::from("Preset: Curvy"),
+            preset_idx: 1,
+        }];
+        let mv = vec![
+            NativeEntry::CharacterSwap {
+                label: String::from("Play as Mandy"),
+                target: 1,
+            },
+            NativeEntry::MandyVicki {
+                label: String::from("Mandy — Default"),
+                idx: 0,
+            },
+        ];
+        sync_standalone_tabs(&bs, &mv, true);
+        assert!(!lookup_local_label(TXT_TAB_BS).is_null());
+        assert!(!lookup_local_label(TXT_TAB_MV).is_null());
+        assert!(!lookup_local_label(TXT_OUTFIT_NAKED).is_null());
+
+        // Tabs: 0=Outfits (with Naked at idx 3), 6=Body Studio, 7=Mandy and Vicki, 8=Appearance Menu
+        OUTFITS_TAB_IDX.store(0, Ordering::Release);
+        NAKED_OUTFIT_IDX.store(3, Ordering::Release);
+        BS_TAB_IDX.store(6, Ordering::Release);
+        MV_TAB_IDX.store(7, Ordering::Release);
+        AM_TAB_IDX.store(8, Ordering::Release);
+        TOTAL_TABS.store(9, Ordering::Release);
+
+        // Open Wardrobe -> on Outfits tab (0).
+        assert!(handle_cat_subcats(CAT_WARDROBE, 1, [NODE_WARDROBE, 0, 0], 1000, true));
+        assert_eq!(poll_command(1000), Some(PendingCommand::WardrobeOpened));
+
+        // Focus & Select Naked (idx 3) in Outfits -> swallowed and emits EquipNaked!
+        assert!(!handle_shop_menu_event([EV_ITEM_FOCUSED, 3, 0, 0, 0, 0], 1100, || {}));
+        assert!(handle_shop_menu_event([EV_ITEM_SELECTED, 3, 0, 0, 0, 0], 1200, || {}));
+        assert_eq!(poll_command(1200), Some(PendingCommand::EquipNaked));
+        assert!(!take_external_commit());
+
+        // Direct-click Body Studio top-level tab (6) -> flat 1-level tab active immediately!
+        assert!(!handle_shop_menu_event([EV_ITEM_SELECTED, 6, TAB_GROUP_ID, 0, 0, 0], 1400, || {}));
+        assert!(ON_AM_TAB.load(Ordering::Acquire));
+        assert_eq!(ACTIVE_CAT.load(Ordering::Acquire), CAT_IDX_BS as u32);
+        // Select row 0 in Body Studio at t=1700 -> swallowed and commits (CAT_IDX_BS, 0)!
+        assert!(handle_shop_menu_event([EV_ITEM_SELECTED, 0, 0, 0, 0, 0], 1700, || {}));
+        assert_eq!(
+            poll_command(1700),
+            Some(PendingCommand::Commit {
+                cat: CAT_IDX_BS,
+                idx: 0
+            })
+        );
+
+        // RB from flat Body Studio tab (6) -> Mandy and Vicki tab (7) works cleanly!
+        assert!(!handle_shop_menu_event([EV_TAB_NEXT, 0, 0, 0, 0, 0], 1900, || {}));
+        assert_eq!(CUR_TAB.load(Ordering::Acquire), 7);
+        assert_eq!(ACTIVE_CAT.load(Ordering::Acquire), CAT_IDX_MV as u32);
+        // Select row 1 in Mandy & Vicki at t=2200 -> swallowed and commits (CAT_IDX_MV, 1)!
+        assert!(handle_shop_menu_event([EV_ITEM_SELECTED, 1, 0, 0, 0, 0], 2200, || {}));
+        assert_eq!(
+            poll_command(2200),
+            Some(PendingCommand::Commit {
+                cat: CAT_IDX_MV,
+                idx: 1
+            })
+        );
+
+        // Clean up global standalone flags for subsequent tests.
+        sync_standalone_tabs(&[], &[], false);
+        BS_TAB_IDX.store(u32::MAX, Ordering::Release);
+        MV_TAB_IDX.store(u32::MAX, Ordering::Release);
+        NAKED_OUTFIT_IDX.store(u32::MAX, Ordering::Release);
+        reset_session_state();
     }
 }

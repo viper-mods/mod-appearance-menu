@@ -25,7 +25,11 @@ mod fast;
 mod favorites;
 mod geo;
 mod kinds;
+mod mandy_vicki;
 mod npcs;
+mod obody;
+mod obody_gdl;
+mod pause_mod_settings;
 mod mesh;
 mod other;
 mod presets;
@@ -46,8 +50,8 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use viper::appearance::{Item, Outfit};
-use viper::menu::{Event, Input, Menu, MenuHandler, Page, Row};
-use viper::{Error, Flow, Game, Key, Mod, Model, Result, ScriptHandle};
+use viper::menu::{Event, Input, Menu, MenuHandler, Page, Row, RowKind};
+use viper::{Args, Error, Flow, Game, Key, Mod, Model, Result, ScriptHandle};
 
 use profile::{PresetMode, ProfileStore, TargetCharacter};
 
@@ -104,7 +108,35 @@ fn register(m: &mut Mod) {
     );
     sliders::install(sliders_store.cbbe_compat);
     wardrobe_native::install(sliders_store.native_wardrobe);
+    #[cfg(target_os = "windows")]
+    {
+        let base = viper::hooks::game_base();
+        if base != 0 {
+            if !sliders::external_body_mod_detected() {
+                obody_gdl::install(base);
+            }
+            pause_mod_settings::install(base);
+        }
+    }
     height::install();
+    let obody_pad_hold_name = String::from(m.setting("obody_pad_hold").unwrap_or("LB"));
+    let obody_pad_press_name = String::from(m.setting("obody_pad_press").unwrap_or("DPAD_DOWN"));
+    let obody_max_range = m
+        .setting("obody_max_range")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .map(|v| v.clamp(6.0, 20.0))
+        .unwrap_or(12.0);
+    let obody_hold_still = m.setting_bool("obody_hold_still").unwrap_or(true);
+    let obody_pad_hold = obody::parse_pad_button(&obody_pad_hold_name);
+    let obody_pad_press = obody::parse_pad_button(&obody_pad_press_name);
+    let obody_cfg = obody::ObodyConfig {
+        hold_npc_still: obody_hold_still,
+        max_target_dist_m: obody_max_range,
+        auto_distribute: sliders_store.obody_world_auto,
+        pad_hold: obody_pad_hold_name,
+        pad_press: obody_pad_press_name,
+        npc_model_assignments: BTreeMap::new(),
+    };
     let wardrobe = Wardrobe {
         mine_only: m.setting_bool("only_my_character").unwrap_or(true),
         replace: m.setting_bool("replace_same_place").unwrap_or(true),
@@ -120,6 +152,9 @@ fn register(m: &mut Mod) {
         slider_cat: sliders::SliderCategory::BreastsChest,
         preview_ms: seconds * 1000,
         presets,
+        obody_cfg,
+        obody_pad_hold,
+        obody_pad_press,
         ..Wardrobe::default()
     };
     let wardrobe = Rc::new_cyclic(|this| RefCell::new(Wardrobe { this: this.clone(), ..wardrobe }));
@@ -194,8 +229,10 @@ fn register(m: &mut Mod) {
             w.read_body_hair(g);
             w.read_profiles(g);
             w.read_sliders(g);
+            w.read_obody_config(g);
             w.sync_pin_redirects(g);
             w.sync_native_wardrobe(g);
+            w.sync_pause_mod_settings_state(g);
         }
         let w_nw = w_pin.clone();
         g.every(100, move |g| {
@@ -214,6 +251,13 @@ fn register(m: &mut Mod) {
         g.every(0, move |g| {
             if let Ok(mut w) = w_ht.try_borrow_mut() {
                 w.tick_live_heights(g);
+                w.tick_obody_pad(g);
+                w.tick_obody_gdl(g);
+                w.tick_pause_mod_settings(g);
+                wardrobe_native::poll_body_studio_lr(g.now_ms());
+                if wardrobe_native::has_pending() {
+                    w.tick_native_wardrobe(g);
+                }
             }
             Ok(Flow::Continue)
         });
@@ -270,6 +314,32 @@ fn register(m: &mut Mod) {
             Ok(())
         });
     }
+    {
+        let w = wardrobe.clone();
+        m.action("obody_live", Key::O, move |g| {
+            w.borrow_mut().trigger_obody_live_popup(g);
+            Ok(())
+        });
+    }
+    {
+        let w = wardrobe.clone();
+        m.unbound_action("obody_undress", move |g| {
+            w.borrow_mut().toggle_undress_closest_npc(g);
+            Ok(())
+        });
+    }
+}
+
+/// `no_std` Newton-Raphson `sqrtf` for short NPC distances.
+fn sqrtf_approx(x: f32) -> f32 {
+    if x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1FC0_0000);
+    for _ in 0..4 {
+        y = 0.5 * (y + x / y);
+    }
+    y
 }
 
 /// What the player reads before a rescan.
@@ -299,10 +369,18 @@ impl MenuHandler for SharedMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
         let mut w = self.0.borrow_mut();
         w.menu_open = true;
+        if w.obody_popup_requested {
+            w.obody_popup_requested = false;
+            w.opened_on_phone = false;
+            let _ = w.load(g);
+            w.load_vicbbe_presets(g);
+            w.start_obody_session(g);
+            return Ok(w.obody_live_page(g));
+        }
         w.opened_on_phone = height::is_cellphone_active();
         if w.opened_on_phone {
             viper::log!(
-                "appearance: opened while native cellphone / Phone OS is active — keeping 3D phone framing on menu pages, using main-screen Wardrobe UI + camera inside piece browsers"
+                "appearance: opened while native cellphone / Phone OS is active — using main-screen Wardrobe UI for clothing categories and piece browsers"
             );
         }
         let reopen = w.reopen.take();
@@ -326,22 +404,74 @@ impl MenuHandler for SharedMenu {
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
-        self.0.borrow_mut().event(g, menu, event)
+        let mut w = self.0.borrow_mut();
+        let was_clothes = w.opened_on_phone && menu.page().is_some_and(|p| clothes_page(p.id, w.group));
+        let left_clothes = matches!(&event, Event::Left { page } if clothes_page(*page, w.group));
+        let result = w.event(g, menu, event);
+        if w.opened_on_phone && w.shop.is_none() {
+            let mut shown = false;
+            if let Some(p) = menu.page_mut().filter(|p| clothes_page(p.id, w.group) && w.use_shop_screen()) {
+                w.screen.show(g, clothes_view(p));
+                if !w.screen.failed() {
+                    claim_clothes_page(p);
+                    if w.camera_on {
+                        let focus = if matches!(p.id, HEAD_SCALE_EDIT | FACE_SCULPT | FACE_SCULPT_EDIT) {
+                            camera::Focus(0.64, 0.95, false)
+                        } else {
+                            camera::WHOLE
+                        };
+                        w.camera.look(g, focus);
+                    }
+                    shown = true;
+                }
+            }
+            if !shown && (was_clothes || left_clothes) {
+                let returning_to_main = menu.page().is_some_and(|p| p.id == MAIN);
+                w.screen.hide(g);
+                w.camera.off(g);
+                if returning_to_main && height::is_cellphone_active() {
+                    // Entering a `drawn_by_mod()` wardrobe page invokes `root.viper_hide`, which ends
+                    // VIper Phone OS's Scaleform mirror session. Leaving `MAIN` open here would invoke
+                    // `root.viper_set` un-intercepted and pop up the legacy overlay menu! Close cleanly
+                    // and ask Phone OS to re-arm mirroring and reopen Appearance Menu on the handset.
+                    menu.close();
+                    g.after(50, |g| {
+                        if height::is_cellphone_active() {
+                            let _ = g.call_export(
+                                "viper-phone-os",
+                                "os_open_mod",
+                                &Args::new().with("viper_appearance_menu"),
+                            );
+                        }
+                        Ok(())
+                    });
+                } else if let Some(p) = menu.page_mut().filter(|p| clothes_page(p.id, w.group)) {
+                    restore_phone_page(p);
+                }
+            }
+        }
+        result
     }
 
     fn closed(&mut self, g: &Game<'_>) {
         let mut w = self.0.borrow_mut();
         w.menu_open = false;
+        if w.opened_on_phone {
+            w.screen.hide(g);
+        }
         w.opened_on_phone = false;
         w.leave_shop(g);
         w.camera.off(g);
         w.free_other(g);
+        w.close_obody_session(g);
         w.offline_slot = None;
     }
 }
 
 const LEAD_MAN: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
 const LEAD_WOMAN: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
+const LEAD_MANDY: Model = Model::from_hash(0x9546_0BFD_B390_7738);
+const LEAD_VICKI: Model = Model::from_hash(0x6307_3D1E_E4A0_783A);
 
 /// Body places. A new piece replaces what is worn in the same place.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -499,6 +629,98 @@ fn title(t: &str) -> String {
     let mut out: String = t.chars().take(TITLE - 1).collect::<String>().trim_end().to_string();
     out.push('\u{2026}');
     out
+}
+
+// Phone OS mirrors ordinary menu pages on the handset. Once the player enters Clothes or
+// Body editor from Phone OS, every clothing & body subpage stays on the wardrobe screen
+// (`drawn_by_mod`) so the legacy VIper overlay menu never pops up alongside or instead of it.
+fn clothes_page(id: u32, group: Group) -> bool {
+    matches!(
+        id,
+        CLOTHES
+            | WORN
+            | SETS
+            | IDS
+            | STYLES
+            | PREVIEW
+            | BODY_MENU
+            | BODY_EDITOR
+            | BODY_PIECE
+            | BODY_SLIDERS
+            | SLIDER_PRESETS
+            | SLIDER_CAT
+            | SLIDER_EDIT
+            | MOVED_FROM_BODY
+            | HEIGHT_EDIT
+            | HEAD_SCALE_EDIT
+            | JIGGLE_EDIT
+            | ALIGN_EDIT
+            | FACE_SCULPT
+            | FACE_SCULPT_EDIT
+    ) || ((TREE..TREE_END).contains(&id)
+        && matches!(
+            group,
+            Group::OwnClothes | Group::Components | Group::Props | Group::OwnBody | Group::Body | Group::BodyShape
+        ))
+        || (id == LIST
+            && matches!(
+                group,
+                Group::OwnClothes
+                    | Group::Components
+                    | Group::Props
+                    | Group::All
+                    | Group::Ids
+                    | Group::OwnBody
+                    | Group::Body
+                    | Group::BodyShape
+            ))
+}
+
+fn restore_phone_page(p: &mut Page) {
+    let selected = p.selected();
+    let mut plain = Page::new(p.id, core::mem::take(&mut p.title), core::mem::take(&mut p.rows));
+    plain.search = p.search.take();
+    plain.select(selected);
+    *p = plain;
+}
+
+fn claim_clothes_page(p: &mut Page) {
+    let page = core::mem::replace(p, Page::new(0, "", Vec::new()));
+    *p = page.drawn_by_mod();
+}
+
+fn clothes_view(p: &Page) -> screen::View {
+    let n = p.rows.len();
+    let at = p.selected();
+    let top = at.saturating_sub(screen::ROWS / 2).min(n.saturating_sub(screen::ROWS));
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let rows = p.rows.iter().skip(top).take(screen::ROWS)
+        .map(|r| {
+            let detail = if !r.detail.is_empty() {
+                clean(&r.detail)
+            } else if let RowKind::Toggle(on) = r.kind {
+                if on { String::from("ON") } else { String::from("OFF") }
+            } else {
+                String::new()
+            };
+            format!("{}\t{detail}\t0", clean(&r.label))
+        })
+        .collect::<Vec<_>>();
+    let hints = if p.search.is_some() {
+        "Type to search  Enter/A select  B back"
+    } else {
+        "Enter/A select  B back"
+    };
+    screen::View {
+        title: p.title.to_uppercase(),
+        search: p.search.clone().unwrap_or_default(),
+        counter: format!("{}/{n}", if n == 0 { 0 } else { at + 1 }),
+        rows: rows.join("\n"),
+        highlighted: if n == 0 { -1 } else { (at - top) as i32 },
+        about: p.rows.get(at).map_or_else(String::new, |r| r.description.clone()),
+        hints: hints.into(),
+        ..Default::default()
+    }
 }
 
 /// A page whose title fits.
@@ -865,6 +1087,8 @@ struct Wardrobe {
     slider_cat: sliders::SliderCategory,
     /// Channel indices shown on the open `SLIDER_CAT` page.
     slider_channels: Vec<usize>,
+    /// Standalone VICBBE `.json` / BodySlide `.xml` presets discovered in `cbbe_presets/` or `body_studio/presets/`.
+    vicbbe_presets: Vec<sliders::VicbbePreset>,
     /// Channel index currently open in `SLIDER_EDIT`.
     slider_open_idx: usize,
     /// One-shot log guard per protagonist slot (`[Jason, Lucia]`) once live sliders apply.
@@ -873,6 +1097,10 @@ struct Wardrobe {
     anchors: anchor::AnchorMemory,
     /// Dynamic browsable category submenus published to the native safehouse wardrobe `"Appearance Menu"` tab.
     native_categories: Vec<wardrobe_native::NativeCategory>,
+    /// Standalone top-level `"Body Studio"` tab rows (`CAT_IDX_BS`, auto-yields to `vi_body.dll`).
+    native_bs_entries: Vec<wardrobe_native::NativeEntry>,
+    /// Standalone top-level `"Mandy and Vicki"` tab rows (`CAT_IDX_MV`, auto-yields to `bbc_mods.dll`).
+    native_mv_entries: Vec<wardrobe_native::NativeEntry>,
     /// Outfit snapshot taken before hovering uncommitted native wardrobe previews.
     native_preview_base: Option<(ScriptHandle, Vec<Item>)>,
     /// Active uncommitted hover height preview inside the native Safehouse Wardrobe `(slot, mult)`.
@@ -886,12 +1114,68 @@ struct Wardrobe {
     /// Channel index currently open inside `FACE_SCULPT_EDIT`.
     face_open_idx: usize,
     /// `true` when Appearance Menu was opened while GTA VI's native 3D cellphone (e.g. VIper Phone OS)
-    /// is active: keeps the 3D phone camera on all `viper::menu` pages (so the phone screen stays
-    /// readable!) while switching cleanly to main-screen `screen.gfx` + Wardrobe framing inside piece browsers.
+    /// is active. Clothing categories and piece browsers use the main screen instead of the phone glass.
     opened_on_phone: bool,
     /// World position recorded when the player manually nudged Scene/Intimacy alignment per slot,
     /// used by `auto_reset_align_on_exit` to clear manual offsets once they walk away / enter a vehicle.
     align_anchor_pos: [Option<[f32; 3]>; 2],
+    /// World position recorded when `wardrobe_native::is_in_wardrobe()` became true, used to clear
+    /// stale `IN_WARDROBE` state if the player left Wardrobe without firing an exit hotkey event.
+    wardrobe_open_pos: Option<[f32; 3]>,
+    /// Throttled timestamp (ms) per slot for auto-align diagnostic logs when a partner is nearby.
+    auto_align_diag_ms: [u64; 2],
+    /// When `true`, displays a live Auto-Align Targeting & Diagnostic HUD on screen.
+    align_hud: bool,
+    /// Last timestamp (ms) the targeting HUD was refreshed.
+    align_hud_last_ms: u64,
+    /// Last `(mtime, size)` observed on `bbc-mods.log` for zero-cost animation-name polling.
+    bbc_log_stamp: (u64, u64),
+    /// Last `(mtime, size)` observed on `plugins\hotcofvie\hotcofvie.log` for Hot CofVIe scenes.
+    hotcofvie_log_stamp: (u64, u64),
+    /// Last timestamp (ms) intimacy logs were polled for active stage names.
+    bbc_log_poll_ms: u64,
+    /// Latest parsed intimacy animation-name hints per protagonist slot (`[Jason, Lucia]`).
+    bbc_anim_hints: [Option<height::AnimSceneHint>; 2],
+    /// Persistent OBody configuration (compatible with VICBBE `mods/body_studio/obody.json`).
+    obody_cfg: obody::ObodyConfig,
+    /// When `true`, `SharedMenu::open` opens the OBody Live Nearest-NPC popup directly as root page.
+    obody_popup_requested: bool,
+    /// Candidate targets (stared NPCs sorted by gaze score, closest fallback, plus self) for `Switch Target`.
+    obody_candidates: Vec<ObodyNpcTarget>,
+    /// Index of active target inside `obody_candidates`.
+    obody_candidate_idx: usize,
+    /// Currently targeted ped for OBody Live.
+    obody_target: Option<ObodyNpcTarget>,
+    /// Handle of NPC currently held still via `ped.stand_still(None)` while OBody Live is open.
+    obody_held_npc: Option<ScriptHandle>,
+    /// Currently highlighted/active preset slug in `OBODY_LIVE` (used by `Save Preset For This NPC Model`).
+    obody_active_slug: String,
+    /// Simple xorshift64 RNG state for `Random Installed CBBE Preset`.
+    obody_rng: u64,
+    /// Selected slider channel index inside `OBODY_SLIDER_EDIT`.
+    obody_slider_idx: usize,
+    /// Active slider channel indices for the targeted NPC's gender inside `OBODY_SLIDERS`.
+    obody_slider_channels: Vec<usize>,
+    /// Saved original outfits for NPCs undressed via OBody Live (so Redress restores cleanly).
+    obody_saved_outfits: Vec<(ScriptHandle, Vec<Item>)>,
+    /// Persistent per-NPC body slider overrides edited in OBody Live (`ped_addr -> (is_male, sliders)`).
+    obody_npc_sliders: BTreeMap<usize, (bool, sliders::CharacterSliders)>,
+    /// Pre-preview body snapshot when browsing `OBODY_LIVE` (reverted if closed without committing).
+    obody_preview_base: Option<(usize, bool, sliders::CharacterSliders)>,
+    /// Controller combo bitmasks (`hold`, `press`) for triggering OBody Live in-game.
+    obody_pad_hold: u16,
+    obody_pad_press: u16,
+    /// Previous controller button bitmask for clean rising-edge combo detection.
+    obody_pad_prev: u16,
+    /// Timestamp (ms) of last periodic OBody NPC morph re-application.
+    obody_reapply_ms: u64,
+    /// Active rows shown in Rockstar's native `generic_dynamic_list` (`0x2848_F83F`) OBody window.
+    obody_gdl_rows: Vec<ObodyGdlRowKind>,
+    /// Currently focused row index in `obody_gdl`.
+    obody_gdl_focused: usize,
+    /// `true` once we have scanned `mods\body_studio\presets\` (including `.viper-rt-*` parent and
+    /// sibling runtime folders like `vodka-BBC`) to non-destructively import BBC/VICBBE presets.
+    bbc_presets_migrated: bool,
     /// One-shot log guard per protagonist slot (`[Jason, Lucia]`) when custom height applies live.
     height_apply_logged: [bool; 2],
     /// Per-protagonist external matrix-lock yield guard (detects VISF/intimacy `anchor_ped_matrix`
@@ -985,7 +1269,35 @@ const JIGGLE_EDIT: u32 = 31;
 const ALIGN_EDIT: u32 = 32;
 const FACE_SCULPT: u32 = 33;
 const FACE_SCULPT_EDIT: u32 = 34;
+const OBODY_LIVE: u32 = 35;
+const OBODY_PRESETS: u32 = 36;
+const OBODY_SLIDERS: u32 = 37;
+const OBODY_SLIDER_EDIT: u32 = 38;
+const OBODY_SETTINGS: u32 = 39;
 const TREE_END: u32 = 120;
+
+/// Ped targeted by OBody Live (stared NPC in view cone, closest fallback, or self).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ObodyGdlRowKind {
+    Header,
+    Preset { slug: String, name: String },
+    UndressToggle,
+    RandomPreset,
+    SaveForModel,
+    SwitchTarget,
+    VanillaStock,
+}
+
+#[derive(Clone)]
+struct ObodyNpcTarget {
+    handle: ScriptHandle,
+    addr: usize,
+    dist_m: f32,
+    is_male: bool,
+    is_player: bool,
+    model_hash: u64,
+    display_name: String,
+}
 
 /// What a row of the menu tree does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4024,10 +4336,8 @@ impl Wardrobe {
         self.draw_shop(g, menu);
     }
 
-    /// True when GTA VI's native 3D cellphone (e.g. VIper Phone OS) is active AND we are on a
-    /// `viper::menu` page (which Phone OS mirrors onto the 3D phone glass!), so we keep the 3D
-    /// phone right in front of the camera. When entering Appearance Menu's dedicated main-screen
-    /// Wardrobe browser (`self.shop.is_some()`), returns `false` so the Wardrobe camera frames the character!
+    /// Default framing outside a piece browser. SharedMenu overrides this for clothing
+    /// categories once their main-screen overlay is available.
     #[inline]
     fn on_cellphone(&self) -> bool {
         (self.opened_on_phone || height::is_cellphone_active()) && self.shop.is_none()
@@ -5544,15 +5854,18 @@ impl Wardrobe {
             String::from("Vanilla stock")
         };
         let mut rows = alloc::vec![
-            Row::submenu("Starter presets (CBBE-compatible)")
+            Row::submenu("CBBE / VICBBE presets")
                 .detail(status_detail)
                 .description(if yielding {
                     "CBBE / External Body Mod compatibility is yielding body morphs. Switch compat to Off in Settings to drive sliders from Appearance Menu."
                 } else {
-                    "One-click CBBE-compatible body presets for Jason & Lucia, tuned cleanly inside GTA VI's native rig envelope."
+                    "Built-in presets plus standalone VICBBE (.json) & BodySlide (.xml) presets from cbbe_presets/ or body_studio/presets/."
                 }),
             Row::toggle("Uncapped slider range", self.sliders.uncapped)
                 .description("Off: safe standard range (-1.0 to +1.0). On: extended BodySlide range (-1.5 to +2.2)."),
+            Row::action("Skin Normal / Abs Tier")
+                .detail(lead.normal_tier.label())
+                .description("Cycles native GTA VI sculpted skin normals (Auto / Smooth / Athletic / Six-Pack Abs / Heavy) on Lucia, Jason, Mandy & Vicky."),
         ];
         for cat in sliders::SliderCategory::ALL {
             let count = sliders::CHANNELS
@@ -5571,6 +5884,16 @@ impl Wardrobe {
             rows.push(Row::submenu(cat.label()).detail(detail).description(cat.description()));
         }
         rows.push(
+            Row::submenu("OBody: NPC Switcher & Settings")
+                .detail(format!("{:.0}m · {} saved", self.obody_cfg.max_target_dist_m, self.obody_cfg.npc_model_assignments.len()))
+                .description("Configure VI OBody Live (stare-at-NPC targeting, Max Stare Range 6–20 m, Hold NPC Still, controller combo, World Auto-Distribution, and saved NPC models)."),
+        );
+        rows.push(
+            Row::action("OBody: Undress / Redress Stared NPC")
+                .detail("Toggle")
+                .description("Strips clothing off the NPC you are looking at (or closest within range) so you can inspect their body, and restores their exact original outfit on Redress."),
+        );
+        rows.push(
             Row::action("Reset all sliders to Stock")
                 .detail(who)
                 .description("Clears all continuous body slider overrides for this character and restores vanilla stock shape."),
@@ -5578,20 +5901,182 @@ impl Wardrobe {
         page(BODY_SLIDERS, &format!("Body sliders: {who}"), rows)
     }
 
-    fn slider_presets_page(&self, g: &Game<'_>) -> Page {
-        let slot = self.slider_slot(g);
-        let active = &self.sliders.leads[slot].active_preset;
-        let rows: Vec<Row> = sliders::STARTER_PRESETS
-            .iter()
-            .map(|p| {
-                let mut r = Row::action(p.name).description(p.description);
-                if active == p.name {
-                    r = r.detail("Active");
+    /// Discovers every existing `<runtime>\mods\body_studio` folder across:
+    /// 1) `<exe_dir>\mods\body_studio`
+    /// 2) `<parent(exe_dir)>\mods\body_studio` (handles VIper `.viper-rt-*` patched subfolders)
+    /// 3) Sibling runtime folders under `<parent(exe_dir)>` and `<parent(parent(exe_dir))>`
+    ///    (e.g. `X:\gta 6 runtimes\vodka-BBC\mods\body_studio` when running `vodka-hotcofvie`).
+    #[cfg(all(not(test), target_os = "windows", target_arch = "x86_64"))]
+    fn discover_bbc_body_studio_dirs() -> Vec<viper_rt::sys::WidePath> {
+        let exe_dir = viper_rt::sys::exe_dir();
+        let (direct_roots, containers) = obody::bbc_search_bases(&exe_dir);
+        let mut seen: Vec<String> = Vec::new();
+        let mut out: Vec<viper_rt::sys::WidePath> = Vec::new();
+        let mut try_push = |p: viper_rt::sys::WidePath| {
+            if viper_rt::sys::is_dir(&p) {
+                let key = obody::u16_path_display(p.units()).to_ascii_lowercase();
+                if !seen.iter().any(|s| s == &key) {
+                    seen.push(key);
+                    out.push(p);
                 }
-                r
-            })
-            .collect();
-        page(SLIDER_PRESETS, "Body slider presets", rows)
+            }
+        };
+        for root in &direct_roots {
+            try_push(viper_rt::sys::WidePath::join(&[root.as_slice()], "mods\\body_studio"));
+        }
+        for cont in &containers {
+            let cont_wp = viper_rt::sys::WidePath::join(&[cont.as_slice()], "");
+            if let Some(entries) = viper_rt::sys::list_dir(&cont_wp) {
+                for e in entries {
+                    if !e.is_dir || e.name.starts_with(".viper-rt") || e.name.starts_with('.') {
+                        continue;
+                    }
+                    let tail = format!("{}\\mods\\body_studio", e.name);
+                    try_push(viper_rt::sys::WidePath::join(&[cont.as_slice()], &tail));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(not(all(not(test), target_os = "windows", target_arch = "x86_64")))]
+    fn discover_bbc_body_studio_dirs() -> Vec<viper_rt::sys::WidePath> {
+        Vec::new()
+    }
+
+    /// Non-destructively copies any `.json` / `.xml` presets found in BBC/VICBBE
+    /// `mods\body_studio\presets\` folders into `mods\viper_appearance_menu\cbbe_presets\`
+    /// without overwriting existing user presets.
+    fn migrate_bbc_presets_once(&mut self, g: &Game<'_>) {
+        if self.bbc_presets_migrated {
+            return;
+        }
+        self.bbc_presets_migrated = true;
+        let bs_dirs = Self::discover_bbc_body_studio_dirs();
+        for bs_dir in bs_dirs {
+            let presets_dir = viper_rt::sys::WidePath::join(&[bs_dir.units()], "presets");
+            let Some(entries) = viper_rt::sys::list_dir(&presets_dir) else {
+                continue;
+            };
+            let mut imported = 0usize;
+            for e in entries {
+                if e.is_dir {
+                    continue;
+                }
+                let lower = e.name.to_ascii_lowercase();
+                if !lower.ends_with(".json") && !lower.ends_with(".xml") {
+                    continue;
+                }
+                let dest_rel = format!("cbbe_presets/{}", e.name);
+                if g.read_mod_file(&dest_rel).is_ok() {
+                    continue;
+                }
+                let src_path = viper_rt::sys::WidePath::join(&[presets_dir.units()], &e.name);
+                if let Some(bytes) = viper_rt::sys::read_file(&src_path, 512 * 1024) {
+                    if g.write_mod_file(&dest_rel, &bytes).is_ok() {
+                        imported += 1;
+                    }
+                }
+            }
+            if imported > 0 {
+                let src_disp = obody::u16_path_display(presets_dir.units());
+                viper::log!(
+                    "presets: imported {imported} preset(s) from {src_disp} into cbbe_presets/"
+                );
+            }
+        }
+    }
+
+    fn load_vicbbe_presets(&mut self, g: &Game<'_>) {
+        let first_pass = !self.bbc_presets_migrated;
+        self.migrate_bbc_presets_once(g);
+        self.vicbbe_presets.clear();
+        let mut seen: Vec<String> = Vec::new();
+        let mut push_file = |name: &str, text: String| {
+            let lower = name.to_ascii_lowercase();
+            let stem = name
+                .rsplit_once('.')
+                .map(|(s, _)| s)
+                .unwrap_or(name);
+            let parsed = if lower.ends_with(".json") {
+                sliders::parse_vicbbe_json(&text, stem)
+            } else if lower.ends_with(".xml") {
+                sliders::parse_bodyslide_xml(&text, stem)
+            } else {
+                None
+            };
+            if let Some(preset) = parsed {
+                let key = preset.name.to_ascii_lowercase();
+                if !seen.iter().any(|s| s == &key) {
+                    seen.push(key);
+                    self.vicbbe_presets.push(preset);
+                }
+            }
+        };
+        if let Ok(files) = g.mod_files("cbbe_presets") {
+            for entry in files {
+                if !entry.is_dir {
+                    let rel = format!("cbbe_presets/{}", entry.name);
+                    if let Ok(text) = g.read_mod_text(&rel) {
+                        push_file(&entry.name, text);
+                    }
+                }
+            }
+        }
+        if let Ok(files) = g.other_mod_files("body_studio", "presets") {
+            for entry in files {
+                if !entry.is_dir {
+                    let rel = format!("presets/{}", entry.name);
+                    if let Ok(text) = g.read_other_mod_text("body_studio", &rel) {
+                        push_file(&entry.name, text);
+                    }
+                }
+            }
+        }
+        self.vicbbe_presets
+            .sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        if first_pass && !self.vicbbe_presets.is_empty() {
+            viper::log!(
+                "presets: {} user VICBBE/BodySlide preset(s) ready in cbbe_presets/",
+                self.vicbbe_presets.len()
+            );
+        }
+    }
+
+    fn slider_presets_page(&mut self, g: &Game<'_>) -> Page {
+        self.load_vicbbe_presets(g);
+        let slot = self.slider_slot(g);
+        let is_male = slot == 0;
+        let active = self.sliders.leads[slot].active_preset.clone();
+        let mut rows: Vec<Row> = alloc::vec![
+            Row::action("Save Current Sliders as Custom VICBBE Preset")
+                .detail(".json")
+                .description("Saves your current sliders & Skin Normal Tier as a standalone VICBBE .json preset in mods/viper_appearance_menu/cbbe_presets/."),
+        ];
+        for p in sliders::STARTER_PRESETS.iter().filter(|p| p.is_male == is_male) {
+            let mut r = Row::action(p.name).description(p.description);
+            if active == p.name {
+                r = r.detail("Active");
+            } else if p.normal_tier != sliders::NormalTier::Auto {
+                r = r.detail(p.normal_tier.as_key());
+            }
+            rows.push(r);
+        }
+        for p in self.vicbbe_presets.iter().filter(|p| p.is_male == is_male) {
+            let tag = if p.is_male { "VICBBE Male" } else { "VICBBE" };
+            let detail = if active == p.name {
+                String::from("Active")
+            } else {
+                format!("{tag} · {}", p.normal_tier.as_key())
+            };
+            let desc = format!(
+                "Standalone preset ({} channels, normals: {}). Drop .json or BodySlide .xml files in mods/viper_appearance_menu/cbbe_presets/.",
+                p.morphs.len(),
+                p.normal_tier.label()
+            );
+            rows.push(Row::action(&p.name).detail(detail).description(desc));
+        }
+        page(SLIDER_PRESETS, "CBBE / VICBBE presets", rows)
     }
 
     fn slider_cat_page(&mut self, g: &Game<'_>, cat: sliders::SliderCategory) -> Page {
@@ -5642,12 +6127,35 @@ impl Wardrobe {
 
     fn body_sliders_event(&mut self, g: &Game<'_>, menu: &mut Menu, row: usize) -> Result<()> {
         match row {
-            0 => menu.push(self.slider_presets_page(g)),
+            0 => {
+                let p = self.slider_presets_page(g);
+                menu.push(p);
+            }
             1 => {} // toggle handled in Event::Toggled
-            r if r >= 2 && r < 2 + sliders::SliderCategory::ALL.len() => {
-                let cat = sliders::SliderCategory::ALL[r - 2];
+            2 => {
+                let slot = self.slider_slot(g);
+                let next = self.sliders.leads[slot].normal_tier.next();
+                self.sliders.leads[slot].normal_tier = next;
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+                let who = if slot == 0 { "Jason" } else { "Lucia / Female" };
+                say(g, &format!("{who} Skin Normals: {} (re-equip/refresh body to see immediately)", next.label()));
+                let updated = self.body_sliders_page(g);
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(updated.rows);
+                }
+            }
+            r if r >= 3 && r < 3 + sliders::SliderCategory::ALL.len() => {
+                let cat = sliders::SliderCategory::ALL[r - 3];
                 let p = self.slider_cat_page(g, cat);
                 menu.push(p);
+            }
+            r if r == 3 + sliders::SliderCategory::ALL.len() => {
+                // OBody: NPC Switcher & Settings (1:1 VI CBBE v1.2.0 in-game settings).
+                menu.push(self.obody_settings_page());
+            }
+            r if r == 4 + sliders::SliderCategory::ALL.len() => {
+                self.toggle_undress_closest_npc(g);
             }
             _ => {
                 let slot = self.slider_slot(g);
@@ -5666,29 +6174,1373 @@ impl Wardrobe {
         Ok(())
     }
 
-    fn slider_presets_event(&mut self, g: &Game<'_>, menu: &mut Menu, row: usize) -> Result<()> {
-        let Some(preset) = sliders::STARTER_PRESETS.get(row) else { return Ok(()) };
-        let slot = self.slider_slot(g);
-        if preset.uncapped {
-            self.sliders.uncapped = true;
+    // --- 1:1 VI CBBE v1.2.0 `VI OBody` (Camera-Stare Targeting, Live Floating List & obody.json) --
+
+    fn read_obody_config(&mut self, g: &Game<'_>) {
+        let raw = g
+            .read_mod_file("../body_studio/obody.json")
+            .ok()
+            .or_else(|| g.read_mod_file("obody.json").ok());
+        if let Some(bytes) = raw {
+            if let Ok(text) = core::str::from_utf8(&bytes) {
+                let cfg = obody::parse_obody_json(text);
+                self.obody_pad_hold = obody::parse_pad_button(&cfg.pad_hold);
+                self.obody_pad_press = obody::parse_pad_button(&cfg.pad_press);
+                self.sliders.obody_world_auto = cfg.auto_distribute;
+                self.sliders.sync_atomics();
+                self.obody_cfg = cfg;
+                viper::log!(
+                    "obody: loaded obody.json (range={:.0}m, hold_still={}, auto_dist={}, saved_models={})",
+                    self.obody_cfg.max_target_dist_m,
+                    self.obody_cfg.hold_npc_still,
+                    self.obody_cfg.auto_distribute,
+                    self.obody_cfg.npc_model_assignments.len(),
+                );
+            }
         }
-        self.sliders.leads[slot].apply_starter(preset);
+        // Non-destructively import any saved NPC model assignments from BBC's `mods\body_studio\obody.json`
+        // across runtime / `.viper-rt-*` parent / sibling runtime folders.
+        let mut imported_models = 0usize;
+        for bs_dir in Self::discover_bbc_body_studio_dirs() {
+            let ob_path = viper_rt::sys::WidePath::join(&[bs_dir.units()], "obody.json");
+            if let Some(bytes) = viper_rt::sys::read_file(&ob_path, 512 * 1024) {
+                if let Ok(text) = core::str::from_utf8(&bytes) {
+                    let ext = obody::parse_obody_json(text);
+                    let mut from_here = 0usize;
+                    for (model_key, slug) in ext.npc_model_assignments {
+                        if !self.obody_cfg.npc_model_assignments.contains_key(&model_key) {
+                            self.obody_cfg.npc_model_assignments.insert(model_key, slug);
+                            from_here += 1;
+                            imported_models += 1;
+                        }
+                    }
+                    if from_here > 0 {
+                        let disp = obody::u16_path_display(ob_path.units());
+                        viper::log!(
+                            "obody: imported {from_here} saved NPC model assignment(s) from {disp}"
+                        );
+                    }
+                }
+            }
+        }
+        if imported_models > 0 {
+            self.write_obody_config(g);
+        }
+    }
+
+    fn write_obody_config(&self, g: &Game<'_>) {
+        let json = obody::serialize_obody_json(&self.obody_cfg);
+        let _ = g.write_mod_file("../body_studio/obody.json", json.as_bytes());
+        let _ = g.write_mod_file("obody.json", json.as_bytes());
+    }
+
+    /// Scans all live peds within `max_target_dist_m`, scoring stared NPCs in the camera view cone
+    /// first (`obody::score_gaze_segment`), then closest fallback NPCs, and finally self-targeting.
+    fn find_obody_targets(&self, g: &Game<'_>) -> Vec<ObodyNpcTarget> {
+        let Ok(me) = g.player() else { return Vec::new() };
+        let Ok(mp) = me.position() else { return Vec::new() };
+        let my_addr = me.entity().address();
+        let cam = g.gameplay_camera();
+        let cam_pos = [cam.position.x, cam.position.y, cam.position.z];
+        let cam_fwd = obody::camera_forward(cam.rotation.pitch, cam.rotation.yaw);
+        let max_d = self.obody_cfg.max_target_dist_m.clamp(6.0, 20.0);
+
+        let mut stared: Vec<(f32, ObodyNpcTarget)> = Vec::new();
+        let mut nearby_fallback: Vec<(f32, ObodyNpcTarget)> = Vec::new();
+
+        for ped in g.peds() {
+            if !ped.is_alive() {
+                continue;
+            }
+            let addr = ped.entity().address();
+            if addr < 0x1_0000 || addr == my_addr {
+                continue;
+            }
+            let Ok(pp) = ped.position() else { continue };
+            let dx = pp.x - mp.x;
+            let dy = pp.y - mp.y;
+            let dz = pp.z - mp.z;
+            let d_player = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+            if d_player > max_d + 2.0 {
+                continue;
+            }
+            let Ok(handle) = ped.entity().handle() else { continue };
+            let model = ped.model().ok().unwrap_or(Model::from_hash(0));
+            let is_female = catalog::is_female(sets::archetype_of(model)).unwrap_or(true);
+            let is_male = !is_female;
+            let model_hash = model.hash();
+            let display_name = obody::friendly_ped_name(model_hash, is_male, false);
+
+            let seg_a = [pp.x, pp.y, pp.z];
+            let seg_b = [pp.x, pp.y, pp.z + 0.72];
+            if let Some((score, dist_m)) =
+                obody::score_gaze_segment(cam_pos, cam_fwd, seg_a, seg_b, max_d)
+            {
+                stared.push((
+                    score,
+                    ObodyNpcTarget {
+                        handle,
+                        addr,
+                        dist_m,
+                        is_male,
+                        is_player: false,
+                        model_hash,
+                        display_name,
+                    },
+                ));
+            } else if d_player <= max_d {
+                nearby_fallback.push((
+                    d_player,
+                    ObodyNpcTarget {
+                        handle,
+                        addr,
+                        dist_m: d_player,
+                        is_male,
+                        is_player: false,
+                        model_hash,
+                        display_name,
+                    },
+                ));
+            }
+        }
+
+        stared.sort_by(|a, b| a.0.total_cmp(&b.0));
+        nearby_fallback.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut out: Vec<ObodyNpcTarget> = stared.into_iter().map(|(_, t)| t).collect();
+        for (_, t) in nearby_fallback.into_iter().take(4) {
+            out.push(t);
+        }
+        // Append self-target (Lucia / Mandy / Vicki / Jason) as fallback or Switch Target option.
+        if let Ok(handle) = me.entity().handle() {
+            let model = me.model().ok().unwrap_or(Model::from_hash(0));
+            let is_male = model.hash() == LEAD_MAN.hash();
+            out.push(ObodyNpcTarget {
+                handle,
+                addr: my_addr,
+                dist_m: 0.0,
+                is_male,
+                is_player: true,
+                model_hash: model.hash(),
+                display_name: obody::friendly_ped_name(model.hash(), is_male, true),
+            });
+        }
+        out
+    }
+
+    fn release_held_obody_npc(&mut self, g: &Game<'_>) {
+        if let Some(who) = self.obody_held_npc.take() {
+            if let Some(ped) = g.ped_from_handle(who) {
+                if let Ok(t) = ped.stand_still(Some(1)) {
+                    t.cancel(g);
+                }
+            }
+        }
+    }
+
+    fn hold_obody_target_if_enabled(&mut self, g: &Game<'_>, t: &ObodyNpcTarget) {
+        self.release_held_obody_npc(g);
+        if self.obody_cfg.hold_npc_still && !t.is_player {
+            if let Some(ped) = g.ped_from_handle(t.handle) {
+                let _ = ped.stand_still(None);
+                self.obody_held_npc = Some(t.handle);
+            }
+        }
+    }
+
+    fn current_sliders_for_target(&self, t: &ObodyNpcTarget) -> sliders::CharacterSliders {
+        if t.is_player {
+            let slot = if t.is_male { 0 } else { 1 };
+            self.sliders.leads[slot].clone()
+        } else {
+            self.obody_npc_sliders
+                .get(&t.addr)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    fn start_obody_session(&mut self, g: &Game<'_>) {
+        self.obody_candidates = self.find_obody_targets(g);
+        self.obody_candidate_idx = 0;
+        self.obody_target = self.obody_candidates.first().cloned();
+        self.obody_active_slug.clear();
+        if let Some(t) = self.obody_target.clone() {
+            let prev = self.current_sliders_for_target(&t);
+            self.obody_preview_base = Some((t.addr, t.is_male, prev));
+            self.hold_obody_target_if_enabled(g, &t);
+        } else {
+            self.obody_preview_base = None;
+        }
+    }
+
+    fn close_obody_session(&mut self, g: &Game<'_>) {
+        if let Some((addr, is_male, prev)) = self.obody_preview_base.take() {
+            let _ = sliders::apply_to_ped(addr, is_male, self.sliders.uncapped, &prev);
+        }
+        self.release_held_obody_npc(g);
+    }
+
+    fn trigger_obody_live_popup(&mut self, g: &Game<'_>) {
+        if sliders::external_body_mod_detected() {
+            return;
+        }
+        if obody_gdl::is_open() {
+            self.close_obody_gdl_session(g, false, true);
+            return;
+        }
+        if self.menu_open || wardrobe_native::is_in_wardrobe() {
+            return;
+        }
+        if !self.open_obody_gdl_session(g) {
+            say(
+                g,
+                "VI OBody: look directly at an NPC (within range) or play as Lucia/Mandy/Vicki/Jason",
+            );
+        }
+    }
+
+    fn build_obody_gdl_rows(&self, target: &ObodyNpcTarget) -> (Vec<ObodyGdlRowKind>, Vec<obody_gdl::GdlRow>) {
+        let mut kinds = Vec::with_capacity(obody_gdl::MAX_OBODY_ROWS);
+        let mut rows = Vec::with_capacity(obody_gdl::MAX_OBODY_ROWS);
+
+        let saved_slug = self
+            .obody_cfg
+            .preset_for_model(target.model_hash)
+            .unwrap_or("");
+        let active_name = if self.obody_active_slug.is_empty() {
+            String::from("Vanilla Stock")
+        } else {
+            self.obody_active_slug.clone()
+        };
+
+        kinds.push(ObodyGdlRowKind::Header);
+        rows.push(obody_gdl::GdlRow {
+            label: format!("~y~OBODY  -  {}~s~", target.display_name),
+            value: active_name,
+            enabled: true,
+            selectable: false,
+        });
+
+        let has_alt = self.obody_candidates.len() > 1;
+        let reserved_footer = if has_alt { 5 } else { 4 };
+        let max_presets = obody_gdl::MAX_OBODY_ROWS.saturating_sub(1 + reserved_footer);
+        let mut added = 0usize;
+
+        for p in sliders::STARTER_PRESETS.iter().filter(|p| p.is_male == target.is_male) {
+            if added >= max_presets {
+                break;
+            }
+            let tag = if self.obody_active_slug.eq_ignore_ascii_case(p.id) {
+                "ACTIVE"
+            } else if saved_slug.eq_ignore_ascii_case(p.id) {
+                "SAVED"
+            } else {
+                "CBBE"
+            };
+            kinds.push(ObodyGdlRowKind::Preset {
+                slug: String::from(p.id),
+                name: String::from(p.name),
+            });
+            rows.push(obody_gdl::GdlRow {
+                label: String::from(p.name),
+                value: String::from(tag),
+                enabled: true,
+                selectable: true,
+            });
+            added += 1;
+        }
+        for vp in self.vicbbe_presets.iter().filter(|p| p.is_male == target.is_male) {
+            if added >= max_presets {
+                break;
+            }
+            let tag = if self.obody_active_slug.eq_ignore_ascii_case(&vp.name) {
+                "ACTIVE"
+            } else if saved_slug.eq_ignore_ascii_case(&vp.name) {
+                "SAVED"
+            } else {
+                "USER"
+            };
+            kinds.push(ObodyGdlRowKind::Preset {
+                slug: vp.name.clone(),
+                name: vp.name.clone(),
+            });
+            rows.push(obody_gdl::GdlRow {
+                label: vp.name.clone(),
+                value: String::from(tag),
+                enabled: true,
+                selectable: true,
+            });
+            added += 1;
+        }
+
+        let is_undressed = self.obody_saved_outfits.iter().any(|(h, _)| *h == target.handle);
+        kinds.push(ObodyGdlRowKind::UndressToggle);
+        rows.push(obody_gdl::GdlRow {
+            label: String::from(if is_undressed {
+                "Redress Target NPC"
+            } else {
+                "Undress Target NPC"
+            }),
+            value: String::from(if is_undressed { "DRESS" } else { "STRIP" }),
+            enabled: true,
+            selectable: true,
+        });
+
+        kinds.push(ObodyGdlRowKind::RandomPreset);
+        rows.push(obody_gdl::GdlRow {
+            label: String::from("Random Installed CBBE Preset"),
+            value: String::from("ROLL"),
+            enabled: true,
+            selectable: true,
+        });
+
+        kinds.push(ObodyGdlRowKind::SaveForModel);
+        rows.push(obody_gdl::GdlRow {
+            label: String::from("Save Preset For This NPC Model"),
+            value: String::from(if !self.obody_active_slug.is_empty() && saved_slug.eq_ignore_ascii_case(&self.obody_active_slug) {
+                "SAVED"
+            } else {
+                "SAVE"
+            }),
+            enabled: true,
+            selectable: true,
+        });
+
+        if has_alt {
+            let next_idx = (self.obody_candidate_idx + 1) % self.obody_candidates.len();
+            let next_nm = &self.obody_candidates[next_idx].display_name;
+            kinds.push(ObodyGdlRowKind::SwitchTarget);
+            rows.push(obody_gdl::GdlRow {
+                label: format!("Switch Target -> {}", next_nm),
+                value: String::from("SWAP"),
+                enabled: true,
+                selectable: true,
+            });
+        }
+
+        kinds.push(ObodyGdlRowKind::VanillaStock);
+        rows.push(obody_gdl::GdlRow {
+            label: String::from("Vanilla Stock (Reset)"),
+            value: String::from(if self.obody_active_slug.is_empty() {
+                "ACTIVE"
+            } else {
+                "STOCK"
+            }),
+            enabled: true,
+            selectable: true,
+        });
+
+        (kinds, rows)
+    }
+
+    fn open_obody_gdl_session(&mut self, g: &Game<'_>) -> bool {
+        self.start_obody_session(g);
+        let Some(target) = self.obody_target.clone() else {
+            return false;
+        };
+        if let Some(saved) = self.obody_cfg.preset_for_model(target.model_hash) {
+            self.obody_active_slug = String::from(saved);
+        }
+        let (kinds, gdl_rows) = self.build_obody_gdl_rows(&target);
+        let held_ptr = if self.obody_cfg.hold_npc_still && !target.is_player {
+            target.addr
+        } else {
+            0
+        };
+        let now = g.now_ms();
+        if obody_gdl::open_window(&gdl_rows, held_ptr, now) {
+            self.obody_gdl_rows = kinds;
+            self.obody_gdl_focused = 1;
+            true
+        } else {
+            self.close_obody_session(g);
+            false
+        }
+    }
+
+    fn close_obody_gdl_session(&mut self, g: &Game<'_>, commit: bool, close_native: bool) {
+        obody_gdl::close_window(close_native, g.now_ms());
+        if commit {
+            self.obody_preview_base = None;
+            self.release_held_obody_npc(g);
+        } else {
+            self.close_obody_session(g);
+        }
+        self.obody_gdl_rows.clear();
+    }
+
+    fn preview_obody_gdl_slug(&mut self, g: &Game<'_>, slug: Option<&str>) {
+        let Some(target) = self.obody_target.clone() else {
+            return;
+        };
+        match slug {
+            Some(s) if !s.is_empty() => {
+                if let Some((sl, uncapped)) = self.apply_slug_to_sliders(s, target.is_male) {
+                    let _ = sliders::apply_to_ped(target.addr, target.is_male, uncapped, &sl);
+                    if target.is_player {
+                        let slot = if target.is_male { 0 } else { 1 };
+                        self.sliders.leads[slot] = sl;
+                    } else {
+                        self.obody_npc_sliders.insert(target.addr, (target.is_male, sl));
+                    }
+                    self.obody_active_slug = String::from(s);
+                }
+            }
+            _ => {
+                let stock = sliders::CharacterSliders::default();
+                let _ = sliders::apply_to_ped(target.addr, target.is_male, false, &stock);
+                if target.is_player {
+                    let slot = if target.is_male { 0 } else { 1 };
+                    self.sliders.leads[slot] = stock;
+                } else {
+                    self.obody_npc_sliders.remove(&target.addr);
+                }
+                self.obody_active_slug.clear();
+            }
+        }
+        let (_, gdl_rows) = self.build_obody_gdl_rows(&target);
+        obody_gdl::sync_rows(&gdl_rows, true);
+        let _ = g;
+    }
+
+    fn tick_obody_gdl(&mut self, g: &Game<'_>) {
+        let now = g.now_ms();
+        if obody_gdl::poll_watchdog(now) {
+            self.close_obody_gdl_session(g, false, false);
+            return;
+        }
+        if !obody_gdl::is_open() {
+            return;
+        }
+        for ev in obody_gdl::drain_events() {
+            match ev {
+                obody_gdl::GdlAction::Ignore => {}
+                obody_gdl::GdlAction::Back => {
+                    self.close_obody_gdl_session(g, false, true);
+                    return;
+                }
+                obody_gdl::GdlAction::FocusRow(idx) => {
+                    if idx < self.obody_gdl_rows.len() {
+                        self.obody_gdl_focused = idx;
+                        match self.obody_gdl_rows[idx].clone() {
+                            ObodyGdlRowKind::Preset { slug, .. } => {
+                                self.preview_obody_gdl_slug(g, Some(&slug));
+                            }
+                            ObodyGdlRowKind::VanillaStock => {
+                                self.preview_obody_gdl_slug(g, None);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                obody_gdl::GdlAction::SelectRow(explicit_idx) => {
+                    let idx = explicit_idx.unwrap_or(self.obody_gdl_focused);
+                    let Some(row) = self.obody_gdl_rows.get(idx).cloned() else {
+                        continue;
+                    };
+                    match row {
+                        ObodyGdlRowKind::Header => {}
+                        ObodyGdlRowKind::Preset { slug, name } => {
+                            self.preview_obody_gdl_slug(g, Some(&slug));
+                            if let Some(t) = &self.obody_target {
+                                if t.is_player {
+                                    self.write_sliders(g);
+                                }
+                                say(g, &format!("VI OBody: applied {} to {}", name, t.display_name));
+                            }
+                            self.close_obody_gdl_session(g, true, true);
+                            return;
+                        }
+                        ObodyGdlRowKind::VanillaStock => {
+                            self.preview_obody_gdl_slug(g, None);
+                            if let Some(t) = &self.obody_target {
+                                if t.is_player {
+                                    self.write_sliders(g);
+                                }
+                                say(g, &format!("VI OBody: reset {} to Vanilla Stock", t.display_name));
+                            }
+                            self.close_obody_gdl_session(g, true, true);
+                            return;
+                        }
+                        ObodyGdlRowKind::UndressToggle => {
+                            if let Some(t) = self.obody_target.clone() {
+                                let _ = self.toggle_undress_npc(g, t.handle);
+                                let (_, gdl_rows) = self.build_obody_gdl_rows(&t);
+                                obody_gdl::sync_rows(&gdl_rows, true);
+                            }
+                        }
+                        ObodyGdlRowKind::RandomPreset => {
+                            let slugs: Vec<String> = self
+                                .obody_gdl_rows
+                                .iter()
+                                .filter_map(|r| match r {
+                                    ObodyGdlRowKind::Preset { slug, .. } => Some(slug.clone()),
+                                    _ => None,
+                                })
+                                .collect();
+                            if !slugs.is_empty() {
+                                let mut x = self.obody_rng ^ now.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                                if x == 0 {
+                                    x = 0xA5A5_5A5A_1234_5678;
+                                }
+                                x ^= x >> 12;
+                                x ^= x << 25;
+                                x ^= x >> 27;
+                                self.obody_rng = x;
+                                let pick = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) as usize) % slugs.len();
+                                let chosen = slugs[pick].clone();
+                                self.preview_obody_gdl_slug(g, Some(&chosen));
+                            }
+                        }
+                        ObodyGdlRowKind::SaveForModel => {
+                            if let Some(t) = self.obody_target.clone() {
+                                let slug_opt = if self.obody_active_slug.is_empty() {
+                                    None
+                                } else {
+                                    Some(self.obody_active_slug.clone())
+                                };
+                                self.obody_cfg.set_preset_for_model(t.model_hash, slug_opt);
+                                self.write_obody_config(g);
+                                self.obody_preview_base = None;
+                                let (_, gdl_rows) = self.build_obody_gdl_rows(&t);
+                                obody_gdl::sync_rows(&gdl_rows, true);
+                                say(g, &format!("VI OBody: saved preset for {} model", t.display_name));
+                            }
+                        }
+                        ObodyGdlRowKind::SwitchTarget => {
+                            if self.obody_candidates.len() > 1 {
+                                self.close_obody_session(g);
+                                self.obody_candidate_idx =
+                                    (self.obody_candidate_idx + 1) % self.obody_candidates.len();
+                                if let Some(next_t) =
+                                    self.obody_candidates.get(self.obody_candidate_idx).cloned()
+                                {
+                                    let prev = self.current_sliders_for_target(&next_t);
+                                    self.obody_preview_base =
+                                        Some((next_t.addr, next_t.is_male, prev));
+                                    self.obody_active_slug = self
+                                        .obody_cfg
+                                        .preset_for_model(next_t.model_hash)
+                                        .map(String::from)
+                                        .unwrap_or_default();
+                                    let held_ptr =
+                                        if self.obody_cfg.hold_npc_still && !next_t.is_player {
+                                            next_t.addr
+                                        } else {
+                                            0
+                                        };
+                                    obody_gdl::set_held_ped(held_ptr);
+                                    self.hold_obody_target_if_enabled(g, &next_t);
+                                    self.obody_target = Some(next_t.clone());
+                                    let (kinds, gdl_rows) = self.build_obody_gdl_rows(&next_t);
+                                    self.obody_gdl_rows = kinds;
+                                    obody_gdl::sync_rows(&gdl_rows, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_pause_mod_settings_state(&self, g: &Game<'_>) {
+        let is_male = g
+            .player()
+            .ok()
+            .and_then(|p| p.model().ok())
+            .is_some_and(|m| !catalog::is_female(sets::archetype_of(m)).unwrap_or(false));
+        let slot = if is_male { 0 } else { 1 };
+
+        let mut names = alloc::vec![String::from("Vanilla Stock")];
+        for p in sliders::STARTER_PRESETS.iter().filter(|p| p.is_male == is_male) {
+            names.push(String::from(p.name));
+        }
+        for vp in self.vicbbe_presets.iter().filter(|p| p.is_male == is_male) {
+            names.push(vp.name.clone());
+        }
+        let tier_idx = match self.sliders.leads[slot].normal_tier {
+            sliders::NormalTier::Auto => 0,
+            sliders::NormalTier::Smooth => 1,
+            sliders::NormalTier::Athletic => 2,
+            sliders::NormalTier::SixPackAbs => 3,
+            sliders::NormalTier::Heavy => 4,
+        };
+        pause_mod_settings::sync_body_studio_state(
+            names,
+            0,
+            tier_idx,
+            self.sliders.uncapped,
+            true,
+        );
+        pause_mod_settings::sync_obody_state(
+            true,
+            self.obody_cfg.max_target_dist_m,
+            self.obody_cfg.hold_npc_still,
+            self.obody_cfg.auto_distribute,
+            0x4F,
+            self.obody_pad_hold,
+            self.obody_pad_press,
+        );
+    }
+
+    fn tick_pause_mod_settings(&mut self, g: &Game<'_>) {
+        let actions = pause_mod_settings::drain_actions();
+        if actions.is_empty() {
+            return;
+        }
+        for act in actions {
+            match act {
+                pause_mod_settings::PauseModAction::SwapCharacter(idx) => {
+                    self.swap_female_character(g, idx as u8);
+                    pause_mod_settings::sync_character_swap_idx(idx);
+                }
+                pause_mod_settings::PauseModAction::ApplyBodyPreset(idx) => {
+                    let Ok(player) = g.player() else { continue };
+                    let is_male = player
+                        .model()
+                        .ok()
+                        .is_some_and(|m| !catalog::is_female(sets::archetype_of(m)).unwrap_or(false));
+                    let slot = if is_male { 0 } else { 1 };
+                    let addr = player.entity().address();
+                    if idx == 0 {
+                        self.sliders.leads[slot] = sliders::CharacterSliders::default();
+                    } else {
+                        let starters: Vec<&sliders::StarterPreset> = sliders::STARTER_PRESETS
+                            .iter()
+                            .filter(|p| p.is_male == is_male)
+                            .collect();
+                        let user_p: Vec<&sliders::VicbbePreset> = self
+                            .vicbbe_presets
+                            .iter()
+                            .filter(|p| p.is_male == is_male)
+                            .collect();
+                        let p_idx = idx - 1;
+                        if let Some(st) = starters.get(p_idx) {
+                            self.sliders.leads[slot].apply_starter(st);
+                        } else if let Some(vp) = user_p.get(p_idx.saturating_sub(starters.len())) {
+                            self.sliders.leads[slot].apply_vicbbe_preset(vp);
+                        }
+                    }
+                    let _ = sliders::apply_to_ped(
+                        addr,
+                        is_male,
+                        self.sliders.uncapped,
+                        &self.sliders.leads[slot],
+                    );
+                    self.write_sliders(g);
+                }
+                pause_mod_settings::PauseModAction::SetNormalTier(idx) => {
+                    let is_male = g
+                        .player()
+                        .ok()
+                        .and_then(|p| p.model().ok())
+                        .is_some_and(|m| !catalog::is_female(sets::archetype_of(m)).unwrap_or(false));
+                    let slot = if is_male { 0 } else { 1 };
+                    let tier = match idx {
+                        1 => sliders::NormalTier::Smooth,
+                        2 => sliders::NormalTier::Athletic,
+                        3 => sliders::NormalTier::SixPackAbs,
+                        4 => sliders::NormalTier::Heavy,
+                        _ => sliders::NormalTier::Auto,
+                    };
+                    self.sliders.leads[slot].normal_tier = tier;
+                    if let Ok(player) = g.player() {
+                        let _ = sliders::apply_to_ped(
+                            player.entity().address(),
+                            is_male,
+                            self.sliders.uncapped,
+                            &self.sliders.leads[slot],
+                        );
+                    }
+                    self.write_sliders(g);
+                }
+                pause_mod_settings::PauseModAction::SetUncapped(on) => {
+                    self.sliders.uncapped = on;
+                    self.write_sliders(g);
+                }
+                pause_mod_settings::PauseModAction::SetKeepNaked(_on) => {}
+                pause_mod_settings::PauseModAction::SetObodyEnabled(_on) => {}
+                pause_mod_settings::PauseModAction::SetObodyRangeMeters(m) => {
+                    self.obody_cfg.max_target_dist_m = m.clamp(6.0, 20.0);
+                    self.write_obody_config(g);
+                }
+                pause_mod_settings::PauseModAction::SetObodyHoldStill(on) => {
+                    self.obody_cfg.hold_npc_still = on;
+                    self.write_obody_config(g);
+                }
+                pause_mod_settings::PauseModAction::SetObodyWorldAuto(on) => {
+                    self.obody_cfg.auto_distribute = on;
+                    self.sliders.obody_world_auto = on;
+                    self.write_obody_config(g);
+                    self.write_sliders(g);
+                }
+                pause_mod_settings::PauseModAction::SetObodyKbVk(_vk) => {}
+                pause_mod_settings::PauseModAction::SetObodyPadCombo(m, b) => {
+                    self.obody_pad_hold = m;
+                    self.obody_pad_press = b;
+                    self.obody_cfg.pad_hold = String::from(obody::pad_button_label(m));
+                    self.obody_cfg.pad_press = String::from(obody::pad_button_label(b));
+                    self.write_obody_config(g);
+                }
+                pause_mod_settings::PauseModAction::ClearSavedObodyModels => {
+                    self.obody_cfg.npc_model_assignments.clear();
+                    self.write_obody_config(g);
+                    say(g, "VI OBody: cleared all saved NPC model assignments");
+                }
+            }
+        }
+    }
+
+    fn apply_slug_to_sliders(
+        &self,
+        slug: &str,
+        is_male: bool,
+    ) -> Option<(sliders::CharacterSliders, bool)> {
+        if let Some(st) = sliders::STARTER_PRESETS
+            .iter()
+            .find(|p| p.is_male == is_male && p.id.eq_ignore_ascii_case(slug))
+        {
+            let mut sl = sliders::CharacterSliders::default();
+            sl.apply_starter(st);
+            return Some((sl, self.sliders.uncapped || st.uncapped));
+        }
+        if let Some(vp) = self
+            .vicbbe_presets
+            .iter()
+            .find(|p| p.is_male == is_male && p.name.eq_ignore_ascii_case(slug))
+        {
+            let mut sl = sliders::CharacterSliders::default();
+            sl.apply_vicbbe_preset(vp);
+            return Some((sl, self.sliders.uncapped || vp.uncapped));
+        }
+        None
+    }
+
+    fn tick_obody_pad(&mut self, g: &Game<'_>) {
+        let now = g.now_ms();
+        // Periodically keep live OBody per-instance AND saved `obody.json` per-model overrides applied!
+        if !sliders::external_body_mod_detected()
+            && (!self.obody_npc_sliders.is_empty() || !self.obody_cfg.npc_model_assignments.is_empty())
+            && now.saturating_sub(self.obody_reapply_ms) >= 500
+        {
+            self.obody_reapply_ms = now;
+            let my_addr = g.player().ok().map(|p| p.entity().address()).unwrap_or(0);
+            for ped in g.peds() {
+                if !ped.is_alive() {
+                    continue;
+                }
+                let addr = ped.entity().address();
+                if addr < 0x1_0000 || addr == my_addr {
+                    continue;
+                }
+                if let Some((is_male, sl)) = self.obody_npc_sliders.get(&addr) {
+                    let _ = sliders::apply_to_ped(addr, *is_male, self.sliders.uncapped, sl);
+                } else if let Ok(model) = ped.model() {
+                    if let Some(slug) = self.obody_cfg.preset_for_model(model.hash()) {
+                        let is_female = catalog::is_female(sets::archetype_of(model)).unwrap_or(true);
+                        let is_male = !is_female;
+                        if let Some((sl, uncapped)) = self.apply_slug_to_sliders(slug, is_male) {
+                            let _ = sliders::apply_to_ped(addr, is_male, uncapped, &sl);
+                        }
+                    }
+                }
+            }
+        }
+
+        if sliders::external_body_mod_detected()
+            || self.menu_open
+            || wardrobe_native::is_in_wardrobe()
+            || self.obody_pad_press == 0
+        {
+            return;
+        }
+        let buttons = viper::pad::read_game_pad(now).buttons;
+        let prev = self.obody_pad_prev;
+        self.obody_pad_prev = buttons;
+        let hold_ok = self.obody_pad_hold == 0 || (buttons & self.obody_pad_hold) != 0;
+        let just_pressed = (buttons & self.obody_pad_press) != 0 && (prev & self.obody_pad_press) == 0;
+        if hold_ok && just_pressed {
+            self.trigger_obody_live_popup(g);
+        }
+    }
+
+    fn toggle_undress_npc(&mut self, g: &Game<'_>, who: ScriptHandle) -> bool {
+        let _ = self.load(g);
+        let Some(ped) = g.ped_from_handle(who) else {
+            say(g, "OBody: target NPC is no longer loaded");
+            return false;
+        };
+        let Ok(o) = Outfit::of(g, &ped) else {
+            say(g, "OBody: could not read NPC outfit");
+            return false;
+        };
+        let cur = o.items(g);
+        o.release(g);
+
+        if let Some(pos) = self.obody_saved_outfits.iter().position(|(h, _)| *h == who) {
+            let (_, saved) = self.obody_saved_outfits.remove(pos);
+            let _ = self.change(g, who, &cur, saved, String::from("OBody: Redressed NPC"));
+            say(g, "OBody: Redressed NPC");
+            false
+        } else {
+            let body_only: Vec<Item> = cur
+                .iter()
+                .copied()
+                .filter(|old| {
+                    self.by_hash
+                        .get(&old.hash)
+                        .is_none_or(|&pi| self.pieces[pi].body)
+                })
+                .collect();
+            self.obody_saved_outfits.push((who, cur.clone()));
+            let _ = self.change(g, who, &cur, body_only, String::from("OBody: Undressed NPC"));
+            say(g, "OBody: Undressed NPC (press again to Redress)");
+            true
+        }
+    }
+
+    fn toggle_undress_closest_npc(&mut self, g: &Game<'_>) {
+        let targets = self.find_obody_targets(g);
+        if let Some(t) = targets.into_iter().find(|t| !t.is_player) {
+            let h = t.handle;
+            self.obody_target = Some(t);
+            let _ = self.toggle_undress_npc(g, h);
+        } else {
+            say(g, "OBody: no nearby NPC within stare range");
+        }
+    }
+
+    /// Returns `(slug, display_name, is_starter, idx)` for every gender-matched installed preset.
+    fn obody_preset_entries(&self, is_male: bool) -> Vec<(String, String, bool, usize)> {
+        let mut out = Vec::new();
+        for (i, p) in sliders::STARTER_PRESETS.iter().enumerate() {
+            if p.is_male == is_male {
+                out.push((String::from(p.id), String::from(p.name), true, i));
+            }
+        }
+        for (i, vp) in self.vicbbe_presets.iter().enumerate() {
+            if vp.is_male == is_male {
+                out.push((vp.name.clone(), vp.name.clone(), false, i));
+            }
+        }
+        out
+    }
+
+    /// 1:1 VI CBBE v1.2.0 `OBODY_LIVE` floating scrollable list:
+    /// - Gender-matched CBBE/HIMBO/VICBBE presets right at the top (scroll previews live, Select commits & closes!)
+    /// - Undress/Redress, Edit Live Body Sliders, Random Preset, Save For This NPC Model (`obody.json`), Switch Target, Vanilla Stock (Reset).
+    fn obody_live_page(&self, _g: &Game<'_>) -> Page {
+        let Some(t) = self.obody_target.as_ref() else {
+            return page(
+                OBODY_LIVE,
+                "VI OBody: No target in range",
+                alloc::vec![
+                    Row::action("Switch Target / Rescan")
+                        .description("Look directly at an NPC within Max Stare Range and select to lock onto them."),
+                ],
+            );
+        };
+        let mut rows = Vec::new();
+        let presets = self.obody_preset_entries(t.is_male);
+        let saved_slug = self.obody_cfg.preset_for_model(t.model_hash);
+        for (slug, name, is_starter, _) in &presets {
+            let tag = if saved_slug == Some(slug.as_str()) {
+                "Saved"
+            } else if *is_starter {
+                "Built-in"
+            } else {
+                "VICBBE"
+            };
+            rows.push(
+                Row::action(name)
+                    .detail(tag)
+                    .description("Scroll to preview live in 3D · Select to commit & close · Back to revert."),
+            );
+        }
+        let undressed = self.obody_saved_outfits.iter().any(|(h, _)| *h == t.handle);
+        rows.push(
+            Row::action("Undress / Redress Target")
+                .detail(if undressed { "Naked (Redress)" } else { "Clothed (Undress)" })
+                .description("Strips clothing off this target so you can inspect their body, and restores their exact original outfit on Redress."),
+        );
+        rows.push(
+            Row::submenu("Edit Live Body Sliders")
+                .detail("Real-time")
+                .description("Adjust individual CBBE / VICBBE body sliders directly on this target in real time."),
+        );
+        rows.push(
+            Row::action("Random Installed CBBE Preset")
+                .detail(format!("{} pool", presets.len()))
+                .description("Picks a random gender-matched installed preset and applies it live."),
+        );
+        rows.push(
+            Row::action("Save Preset For This NPC Model")
+                .detail(if t.is_player { "Player" } else { "obody.json" })
+                .description("Persists the current preset for all instances of this NPC model in mods/body_studio/obody.json."),
+        );
+        rows.push(
+            Row::action("Switch Target")
+                .detail(format!("{}/{}", self.obody_candidate_idx + 1, self.obody_candidates.len().max(1)))
+                .description("Cycles to the next NPC in view (or yourself)."),
+        );
+        rows.push(
+            Row::action("Vanilla Stock (Reset)")
+                .detail("0.00")
+                .description("Restores this target's exact vanilla stock body shape."),
+        );
+        let title = if t.is_player {
+            format!("VI OBody: {}", t.display_name)
+        } else {
+            format!("VI OBody: {} ({:.1}m)", t.display_name, t.dist_m)
+        };
+        page(OBODY_LIVE, &title, rows)
+    }
+
+    fn apply_obody_preset_index(&mut self, g: &Game<'_>, idx: usize, commit: bool) {
+        let Some(t) = self.obody_target.clone() else { return };
+        let entries = self.obody_preset_entries(t.is_male);
+        let Some((slug, name, is_starter, raw_idx)) = entries.get(idx).cloned() else { return };
+        let mut sl = self.current_sliders_for_target(&t);
+        let mut uncapped = self.sliders.uncapped;
+        if is_starter {
+            if let Some(st) = sliders::STARTER_PRESETS.get(raw_idx) {
+                sl.apply_starter(st);
+                uncapped |= st.uncapped;
+            }
+        } else if let Some(vp) = self.vicbbe_presets.get(raw_idx) {
+            sl.apply_vicbbe_preset(vp);
+            uncapped |= vp.uncapped;
+        }
+        let _ = sliders::apply_to_ped(t.addr, t.is_male, uncapped, &sl);
+        self.obody_active_slug = slug;
+        if commit {
+            if t.is_player {
+                let slot = if t.is_male { 0 } else { 1 };
+                self.sliders.leads[slot] = sl;
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+            } else {
+                self.obody_npc_sliders.insert(t.addr, (t.is_male, sl));
+            }
+            self.obody_preview_base = None;
+            say(g, &format!("VI OBody: applied {name} to {}", t.display_name));
+        }
+    }
+
+    fn obody_live_moved(&mut self, g: &Game<'_>, row: usize) {
+        let Some(t) = self.obody_target.as_ref() else { return };
+        let preset_n = self.obody_preset_entries(t.is_male).len();
+        if row < preset_n {
+            self.apply_obody_preset_index(g, row, false);
+        }
+    }
+
+    fn obody_live_event(&mut self, g: &Game<'_>, menu: &mut Menu, row: usize) {
+        let Some(t) = self.obody_target.clone() else {
+            self.start_obody_session(g);
+            let updated = self.obody_live_page(g);
+            if let Some(p) = menu.page_mut() {
+                p.set_rows(updated.rows);
+            }
+            return;
+        };
+        let presets = self.obody_preset_entries(t.is_male);
+        let n = presets.len();
+        if row < n {
+            self.apply_obody_preset_index(g, row, true);
+            menu.close();
+            return;
+        }
+        match row - n {
+            0 => {
+                // Undress / Redress Target
+                let _ = self.toggle_undress_npc(g, t.handle);
+                let updated = self.obody_live_page(g);
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(updated.rows);
+                }
+            }
+            1 => {
+                // Edit Live Body Sliders
+                self.obody_slider_channels = sliders::CHANNELS
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| if t.is_male { c.male } else { c.female })
+                    .map(|(i, _)| i)
+                    .collect();
+                menu.push(self.obody_sliders_page(&t));
+            }
+            2 => {
+                // Random Installed CBBE Preset
+                if n > 0 {
+                    let mut x = self.obody_rng ^ g.now_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    if x == 0 {
+                        x = 0xD1B5_4A32_D192_ED03;
+                    }
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    self.obody_rng = x;
+                    let pick = (x as usize) % n;
+                    self.apply_obody_preset_index(g, pick, true);
+                }
+            }
+            3 => {
+                // Save Preset For This NPC Model (`obody.json`)
+                if t.is_player {
+                    let slot = if t.is_male { 0 } else { 1 };
+                    self.sliders.sync_atomics();
+                    self.write_sliders(g);
+                    say(g, &format!("VI OBody: saved {} body sliders", t.display_name));
+                } else {
+                    let slug = if !self.obody_active_slug.is_empty() {
+                        self.obody_active_slug.clone()
+                    } else {
+                        presets.first().map(|p| p.0.clone()).unwrap_or_default()
+                    };
+                    if !slug.is_empty() {
+                        self.obody_cfg.set_preset_for_model(t.model_hash, Some(slug.clone()));
+                        self.write_obody_config(g);
+                        self.obody_preview_base = None;
+                        say(
+                            g,
+                            &format!("VI OBody: saved '{slug}' for {} in obody.json", t.display_name),
+                        );
+                        let updated = self.obody_live_page(g);
+                        if let Some(p) = menu.page_mut() {
+                            p.set_rows(updated.rows);
+                        }
+                    }
+                }
+            }
+            4 => {
+                // Switch Target
+                if let Some((addr, is_male, prev)) = self.obody_preview_base.take() {
+                    let _ = sliders::apply_to_ped(addr, is_male, self.sliders.uncapped, &prev);
+                }
+                if self.obody_candidates.len() <= 1 {
+                    self.obody_candidates = self.find_obody_targets(g);
+                    self.obody_candidate_idx = 0;
+                } else {
+                    self.obody_candidate_idx =
+                        (self.obody_candidate_idx + 1) % self.obody_candidates.len();
+                }
+                self.obody_target = self.obody_candidates.get(self.obody_candidate_idx).cloned();
+                self.obody_active_slug.clear();
+                if let Some(nt) = self.obody_target.clone() {
+                    let prev = self.current_sliders_for_target(&nt);
+                    self.obody_preview_base = Some((nt.addr, nt.is_male, prev));
+                    self.hold_obody_target_if_enabled(g, &nt);
+                }
+                let updated = self.obody_live_page(g);
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(updated.rows);
+                }
+            }
+            _ => {
+                // Vanilla Stock (Reset)
+                let stock = sliders::CharacterSliders::default();
+                if t.is_player {
+                    let slot = if t.is_male { 0 } else { 1 };
+                    self.sliders.leads[slot].clear();
+                    self.sliders.sync_atomics();
+                    self.write_sliders(g);
+                } else {
+                    self.obody_npc_sliders.remove(&t.addr);
+                    self.obody_cfg.set_preset_for_model(t.model_hash, None);
+                    self.write_obody_config(g);
+                }
+                let _ = sliders::apply_to_ped(t.addr, t.is_male, self.sliders.uncapped, &stock);
+                self.obody_preview_base = None;
+                say(g, &format!("VI OBody: reset {} to Vanilla Stock", t.display_name));
+            }
+        }
+    }
+
+    fn obody_sliders_page(&self, t: &ObodyNpcTarget) -> Page {
+        let sl = self.current_sliders_for_target(t);
+        let uncapped = self.sliders.uncapped;
+        let rows: Vec<Row> = self
+            .obody_slider_channels
+            .iter()
+            .filter_map(|&idx| sliders::CHANNELS.get(idx))
+            .map(|ch| {
+                let (lo, hi) = ch.range(uncapped);
+                let v = sl.get(ch.id).clamp(lo, hi);
+                Row::submenu(ch.label)
+                    .detail(format!("{v:+.2}"))
+                    .description(format!("Range {lo:+.1} to {hi:+.1}. Use Left/Right to nudge live, or Select for fine steps."))
+            })
+            .collect();
+        page(OBODY_SLIDERS, &format!("Sliders: {}", t.display_name), rows)
+    }
+
+    fn obody_slider_edit_page(&self, t: &ObodyNpcTarget, idx: usize) -> Page {
+        let ch = &sliders::CHANNELS[idx];
+        let (lo, hi) = ch.range(self.sliders.uncapped);
+        let cur = self.current_sliders_for_target(t).get(ch.id).clamp(lo, hi);
+        let cur_s = format!("{cur:+.2}");
+        let rows = alloc::vec![
+            Row::action("Increase (+0.10)").detail(cur_s.clone()),
+            Row::action("Decrease (-0.10)").detail(cur_s.clone()),
+            Row::action("Fine increase (+0.02)").detail(cur_s.clone()),
+            Row::action("Fine decrease (-0.02)").detail(cur_s),
+            Row::action("Jump to Maximum").detail(format!("{hi:+.2}")),
+            Row::action("Reset to Stock (0.00)").detail("0.00"),
+            Row::action("Jump to Minimum").detail(format!("{lo:+.2}")),
+        ];
+        page(OBODY_SLIDER_EDIT, ch.label, rows)
+    }
+
+    fn obody_set_target_channel(&mut self, g: &Game<'_>, t: &ObodyNpcTarget, ch_id: &str, next: f32) {
+        self.obody_preview_base = None;
+        if t.is_player {
+            let slot = if t.is_male { 0 } else { 1 };
+            self.sliders.leads[slot].set(ch_id, next);
+            self.sliders.sync_atomics();
+            self.write_sliders(g);
+            let _ = sliders::apply_to_ped(
+                t.addr,
+                t.is_male,
+                self.sliders.uncapped,
+                &self.sliders.leads[slot],
+            );
+        } else {
+            let entry = self
+                .obody_npc_sliders
+                .entry(t.addr)
+                .or_insert_with(|| (t.is_male, sliders::CharacterSliders::default()));
+            entry.1.set(ch_id, next);
+            let sl_clone = entry.1.clone();
+            let _ = sliders::apply_to_ped(t.addr, t.is_male, self.sliders.uncapped, &sl_clone);
+        }
+    }
+
+    fn obody_slider_edit_event(&mut self, g: &Game<'_>, menu: &mut Menu, row: usize) {
+        let Some(t) = self.obody_target.clone() else { return };
+        let Some(ch) = sliders::CHANNELS.get(self.obody_slider_idx) else { return };
+        let (lo, hi) = ch.range(self.sliders.uncapped);
+        let cur = self.current_sliders_for_target(&t).get(ch.id);
+        let next = match row {
+            0 => (cur + 0.10).clamp(lo, hi),
+            1 => (cur - 0.10).clamp(lo, hi),
+            2 => (cur + 0.02).clamp(lo, hi),
+            3 => (cur - 0.02).clamp(lo, hi),
+            4 => hi,
+            5 => 0.0,
+            _ => lo,
+        };
+        self.obody_set_target_channel(g, &t, ch.id, next);
+        let updated = self.obody_slider_edit_page(&t, self.obody_slider_idx);
+        if let Some(p) = menu.page_mut() {
+            p.set_rows(updated.rows);
+        }
+    }
+
+    fn obody_sliders_side(&mut self, g: &Game<'_>, menu: &mut Menu, right: bool) {
+        let Some(t) = self.obody_target.clone() else { return };
+        let Some(ch) = sliders::CHANNELS.get(self.obody_slider_idx) else { return };
+        let (lo, hi) = ch.range(self.sliders.uncapped);
+        let cur = self.current_sliders_for_target(&t).get(ch.id);
+        let next = (cur + if right { 0.10 } else { -0.10 }).clamp(lo, hi);
+        self.obody_set_target_channel(g, &t, ch.id, next);
+        let updated = self.obody_sliders_page(&t);
+        if let Some(p) = menu.page_mut() {
+            p.set_rows(updated.rows);
+        }
+    }
+
+    /// 1:1 VI CBBE v1.2.0 `OBody: NPC Switcher` in-game settings page.
+    fn obody_settings_page(&self) -> Page {
+        let saved_n = self.obody_cfg.npc_model_assignments.len();
+        let rows = alloc::vec![
+            Row::submenu("Open OBody Live Now")
+                .detail("O / Pad Combo")
+                .description("Locks onto the NPC you are staring at (or yourself) and opens the live preset & slider picker."),
+            Row::action("Undress / Redress Stared NPC")
+                .detail("Toggle")
+                .description("Strips clothing off the stared NPC to inspect their body, and restores their outfit on Redress."),
+            Row::action("Max Stare Range")
+                .detail(format!("{:.0} m", self.obody_cfg.max_target_dist_m))
+                .description("Cycles camera-stare targeting distance (6 m / 8 m / 10 m / 12 m / 16 m / 20 m)."),
+            Row::action("Hold Targeted NPC Still")
+                .detail(if self.obody_cfg.hold_npc_still { "ON" } else { "OFF" })
+                .description("Keeps the targeted NPC standing still while browsing presets in OBody Live, then releases them on close."),
+            Row::action("Controller Hold Button")
+                .detail(self.obody_cfg.pad_hold.clone())
+                .description("Hold button for the controller OBody combo (LB / RB / BACK / LS / RS / none)."),
+            Row::action("Controller Tap Button")
+                .detail(self.obody_cfg.pad_press.clone())
+                .description("Tap button for the controller OBody combo (DPAD_DOWN / RIGHT / LEFT / UP / Y / X / B / A / RS / LS / none)."),
+            Row::action("World Auto-Distribution (Female NPCs)")
+                .detail(if self.obody_cfg.auto_distribute { "ON" } else { "OFF" })
+                .description("Automatically distributes installed female CBBE presets across spawning world NPCs (auto-yields to vi_body.dll)."),
+            Row::action("Clear Saved NPC Models")
+                .detail(format!("{saved_n} saved"))
+                .description("Clears all per-NPC-model preset assignments saved in mods/body_studio/obody.json."),
+        ];
+        page(OBODY_SETTINGS, "OBody: NPC Switcher", rows)
+    }
+
+    fn obody_settings_event(&mut self, g: &Game<'_>, menu: &mut Menu, row: usize) {
+        match row {
+            0 => {
+                self.load_vicbbe_presets(g);
+                self.start_obody_session(g);
+                menu.push(self.obody_live_page(g));
+                return;
+            }
+            1 => {
+                self.toggle_undress_closest_npc(g);
+            }
+            2 => {
+                let cur = self.obody_cfg.max_target_dist_m;
+                let next_i = obody::STARE_RANGE_CHOICES
+                    .iter()
+                    .position(|&r| (r - cur).abs() < 0.5)
+                    .map(|i| (i + 1) % obody::STARE_RANGE_CHOICES.len())
+                    .unwrap_or(3);
+                self.obody_cfg.max_target_dist_m = obody::STARE_RANGE_CHOICES[next_i];
+                self.write_obody_config(g);
+            }
+            3 => {
+                self.obody_cfg.hold_npc_still = !self.obody_cfg.hold_npc_still;
+                self.write_obody_config(g);
+            }
+            4 => {
+                let next_i = obody::PAD_HOLD_CHOICES
+                    .iter()
+                    .position(|&b| b.eq_ignore_ascii_case(&self.obody_cfg.pad_hold))
+                    .map(|i| (i + 1) % obody::PAD_HOLD_CHOICES.len())
+                    .unwrap_or(0);
+                self.obody_cfg.pad_hold = String::from(obody::PAD_HOLD_CHOICES[next_i]);
+                self.obody_pad_hold = obody::parse_pad_button(&self.obody_cfg.pad_hold);
+                self.write_obody_config(g);
+            }
+            5 => {
+                let next_i = obody::PAD_PRESS_CHOICES
+                    .iter()
+                    .position(|&b| b.eq_ignore_ascii_case(&self.obody_cfg.pad_press))
+                    .map(|i| (i + 1) % obody::PAD_PRESS_CHOICES.len())
+                    .unwrap_or(0);
+                self.obody_cfg.pad_press = String::from(obody::PAD_PRESS_CHOICES[next_i]);
+                self.obody_pad_press = obody::parse_pad_button(&self.obody_cfg.pad_press);
+                self.write_obody_config(g);
+            }
+            6 => {
+                self.obody_cfg.auto_distribute = !self.obody_cfg.auto_distribute;
+                self.sliders.obody_world_auto = self.obody_cfg.auto_distribute;
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+                self.write_obody_config(g);
+            }
+            _ => {
+                self.obody_cfg.npc_model_assignments.clear();
+                self.write_obody_config(g);
+                say(g, "VI OBody: cleared all saved NPC model assignments");
+            }
+        }
+        let updated = self.obody_settings_page();
+        if let Some(p) = menu.page_mut() {
+            p.set_rows(updated.rows);
+        }
+    }
+
+    fn slider_presets_event(&mut self, g: &Game<'_>, menu: &mut Menu, row: usize) -> Result<()> {
+        let slot = self.slider_slot(g);
+        let is_male = slot == 0;
+        if row == 0 {
+            let who = if is_male { "jason" } else { "lucia" };
+            let existing = self.vicbbe_presets.len() + 1;
+            let name = format!("Custom {} #{existing}", if is_male { "Jason" } else { "Lucia" });
+            let filename = format!("cbbe_presets/custom_{who}_{existing}.json");
+            let json = sliders::serialize_vicbbe_json(
+                &name,
+                is_male,
+                self.sliders.uncapped,
+                &self.sliders.leads[slot],
+            );
+            match g.write_mod_file(&filename, json.as_bytes()) {
+                Ok(()) => {
+                    self.sliders.leads[slot].active_preset = name.clone();
+                    self.write_sliders(g);
+                    say(g, &format!("Saved custom VICBBE preset: {name}"));
+                }
+                Err(_) => say(g, "Could not save custom preset file"),
+            }
+            let updated = self.slider_presets_page(g);
+            if let Some(p) = menu.page_mut() {
+                p.set_rows(updated.rows);
+            }
+            return Ok(());
+        }
+        let idx = row - 1;
+        let starters: Vec<&sliders::StarterPreset> = sliders::STARTER_PRESETS
+            .iter()
+            .filter(|p| p.is_male == is_male)
+            .collect();
+        let preset_name: String;
+        if let Some(&preset) = starters.get(idx) {
+            if preset.uncapped {
+                self.sliders.uncapped = true;
+            }
+            self.sliders.leads[slot].apply_starter(preset);
+            preset_name = preset.name.to_string();
+        } else {
+            let v_idx = idx.saturating_sub(starters.len());
+            let filtered_v: Vec<sliders::VicbbePreset> = self
+                .vicbbe_presets
+                .iter()
+                .filter(|p| p.is_male == is_male)
+                .cloned()
+                .collect();
+            let Some(vp) = filtered_v.get(v_idx).cloned() else {
+                return Ok(());
+            };
+            if vp.uncapped {
+                self.sliders.uncapped = true;
+            }
+            self.sliders.leads[slot].apply_vicbbe_preset(&vp);
+            preset_name = vp.name;
+        }
         self.sliders.sync_atomics();
         self.write_sliders(g);
         let (e_ok, r_ok) = self.apply_sliders_now(g, slot);
         if self.sliders.cbbe_yielding() {
             say(g, "Saved preset (CBBE compat is yielding — switch to Off to apply via AM)");
         } else if e_ok || r_ok {
-            say(g, &format!("Applied body preset: {}", preset.name));
+            say(g, &format!("Applied body preset: {preset_name}"));
         } else {
             let who = if slot == 0 { "Jason" } else { "Lucia" };
-            say(g, &format!("Saved body preset for {who}: {}", preset.name));
+            say(g, &format!("Saved body preset for {who}: {preset_name}"));
         }
         let updated = self.slider_presets_page(g);
         if let Some(p) = menu.page_mut() {
             p.set_rows(updated.rows);
         }
         Ok(())
+    }
+
+    fn swap_female_character(&mut self, g: &Game<'_>, target: u8) {
+        match target {
+            0 => {
+                if g.player_model_changed() {
+                    let _ = g.restore_player_model();
+                }
+                say(g, "Character Swap: Lucia (default)");
+            }
+            1 => {
+                let _ = g.set_player_model(LEAD_MANDY);
+                say(g, "Character Swap: Mandy");
+            }
+            2 => {
+                let _ = g.set_player_model(LEAD_VICKI);
+                say(g, "Character Swap: Vicki");
+            }
+            _ => {}
+        }
     }
 
     fn slider_edit_event(&mut self, g: &Game<'_>, menu: &mut Menu, row: usize) {
@@ -5889,113 +7741,247 @@ impl Wardrobe {
             || !height::is_vanilla_jiggle(s0.2)
             || face_sculpt::is_slot_active(0)
             || height::has_align_offset(0)
-            || height::get_auto_align_mm(0) != [0, 0, 0];
+            || height::get_auto_align_mm(0) != [0, 0, 0]
+            || self.align_hud;
         let active1 = !height::is_vanilla(s1.0)
             || !height::is_vanilla_head(s1.1)
             || !height::is_vanilla_jiggle(s1.2)
             || face_sculpt::is_slot_active(1)
             || height::has_align_offset(1)
-            || height::get_auto_align_mm(1) != [0, 0, 0];
+            || height::get_auto_align_mm(1) != [0, 0, 0]
+            || self.align_hud;
         if !active0 && !active1 {
             return;
         }
         let now_ms = g.now_ms();
         let allow_yield = self.sliders.yield_scale_in_intimacy;
-        let auto_align_on = self.sliders.auto_align_intimacy && !allow_yield;
-        let in_wardrobe = wardrobe_native::is_in_wardrobe();
+        if self.sliders.auto_align_intimacy && !height::auto_align_enabled() {
+            height::set_auto_align_config(true, self.sliders.align_contact_mode);
+        }
+        if self.sliders.auto_align_intimacy
+            && now_ms.saturating_sub(self.bbc_log_poll_ms) >= 250
+        {
+            self.bbc_log_poll_ms = now_ms;
+            if let Some(tail) = height::poll_bbc_log_text(&mut self.bbc_log_stamp) {
+                self.bbc_anim_hints[0] = height::parse_bbc_log_tail(&tail, true);
+                self.bbc_anim_hints[1] = height::parse_bbc_log_tail(&tail, false);
+            }
+            if let Some(tail) = height::poll_hotcofvie_log_text(&mut self.hotcofvie_log_stamp) {
+                self.bbc_anim_hints[0] = height::parse_hotcofvie_log_tail(&tail, true);
+                self.bbc_anim_hints[1] = height::parse_hotcofvie_log_tail(&tail, false);
+            }
+        }
+        // Only treat the Safehouse Wardrobe as open when `SHOP_MENU` UIApp (`0x4CE0_2008`) is
+        // actively rendered on screen! GTA VI pre-queries `GET_CATALOG_SUBCATEGORIES(CAT_WARDROBE,
+        // [NODE_WARDROBE])` in the background ~5s after spawning in the safehouse, which sets
+        // `wardrobe_native::IN_WARDROBE` even when the player never opened the Wardrobe.
+        let in_wardrobe_ui = wardrobe_native::is_in_wardrobe() && height::is_shop_menu_active();
+        if wardrobe_native::is_in_wardrobe() && !in_wardrobe_ui {
+            if let Ok(me) = g.player() {
+                let in_veh = me.vehicle().ok().flatten().is_some();
+                let moved_far = me.position().ok().is_some_and(|p| {
+                    let cur = [p.x, p.y, p.z];
+                    let anchor = *self.wardrobe_open_pos.get_or_insert(cur);
+                    let dx = cur[0] - anchor[0];
+                    let dy = cur[1] - anchor[1];
+                    let dz = cur[2] - anchor[2];
+                    dx * dx + dy * dy + dz * dz > 3.0 * 3.0
+                });
+                if in_veh || moved_far {
+                    wardrobe_native::reset_session_state();
+                    self.wardrobe_open_pos = None;
+                }
+            }
+        } else {
+            self.wardrobe_open_pos = None;
+        }
         for (slot, active, (desired, head_m, jig_m)) in [(0usize, active0, s0), (1usize, active1, s1)]
         {
             if !active {
                 continue;
             }
+            // Locate the live protagonist ped for `slot` (either `g.player()` or spawned companion
+            // lead ped so auto-alignment & auto-reset keep working even after character switches!).
+            let lead_model = if slot == 0 { LEAD_MAN } else { LEAD_WOMAN };
+            let target_model = self.lead_redirects[slot].unwrap_or(lead_model);
+            let subject: Option<(usize, Option<Model>, [f32; 3], bool, f32)> = g
+                .player()
+                .ok()
+                .filter(|me| {
+                    me.is_alive()
+                        && me
+                            .model()
+                            .ok()
+                            .is_some_and(|md| md == lead_model || md == target_model)
+                })
+                .and_then(|me| {
+                    let p = me.position().ok()?;
+                    let on_foot = me.vehicle().ok().flatten().is_none();
+                    let speed = me.entity().speed().unwrap_or(0.0);
+                    Some((me.entity().address(), me.model().ok(), [p.x, p.y, p.z], on_foot, speed))
+                })
+                .or_else(|| {
+                    for ped in g.peds() {
+                        if !ped.is_alive() {
+                            continue;
+                        }
+                        if ped
+                            .model()
+                            .ok()
+                            .is_some_and(|md| md == lead_model || md == target_model)
+                        {
+                            if let Ok(p) = ped.position() {
+                                let on_foot = ped.vehicle().ok().flatten().is_none();
+                                let speed = ped.entity().speed().unwrap_or(0.0);
+                                return Some((
+                                    ped.entity().address(),
+                                    ped.model().ok(),
+                                    [p.x, p.y, p.z],
+                                    on_foot,
+                                    speed,
+                                ));
+                            }
+                        }
+                    }
+                    None
+                });
+
             // Disable foot-grounding Z shift while seated inside a vehicle (seat anchor owns Z!),
             // and run context-aware intimacy auto-alignment when keeping custom scale on foot!
-            if let Ok(me) = g.player() {
-                let lead_model = if slot == 0 { LEAD_MAN } else { LEAD_WOMAN };
-                let target_model = self.lead_redirects[slot].unwrap_or(lead_model);
-                if me.is_alive()
-                    && me
-                        .model()
-                        .ok()
-                        .is_some_and(|md| md == lead_model || md == target_model)
-                {
-                    let on_foot = me.vehicle().ok().flatten().is_none();
-                    height::set_slot_ground_enabled(slot, on_foot);
+            // Note: do NOT gate auto-alignment on `wardrobe_native::is_in_wardrobe()` because
+            // GTA VI preloads the safehouse Wardrobe catalog in the background while standing in
+            // the safehouse, and same-model Wardrobe clones are already filtered (`p_model == me_model`).
+            if let Some((me_addr, me_model, cur, on_foot, my_speed)) = subject {
+                height::set_slot_ground_enabled(slot, on_foot);
 
-                    if auto_align_on && on_foot && !in_wardrobe && !height::is_vanilla(desired) {
-                        let me_addr = me.entity().address();
-                        let me_model = me.model().ok();
-                        if let Ok(my_pos) = me.position() {
-                            let mut best_partner: Option<(usize, Option<usize>, f32, f32)> = None;
-                            for ped in g.peds() {
-                                if !ped.is_alive() {
-                                    continue;
-                                }
-                                let p_addr = ped.entity().address();
-                                if p_addr == me_addr || p_addr < 0x1_0000 {
-                                    continue;
-                                }
-                                if ped.vehicle().ok().flatten().is_some() {
-                                    continue;
-                                }
-                                // Skip Wardrobe duplicate clones of the exact same model.
-                                let p_model = ped.model().ok();
-                                if p_model == me_model {
-                                    continue;
-                                }
-                                let Ok(pp) = ped.position() else { continue };
-                                let dx = pp.x - my_pos.x;
-                                let dy = pp.y - my_pos.y;
-                                let dz = pp.z - my_pos.z;
-                                let d2 = dx * dx + dy * dy + dz * dz;
-                                if d2 <= 1.85 * 1.85 && best_partner.is_none_or(|b| d2 < b.3) {
-                                    let p_slot = p_model.and_then(|m| self.active_lead_slot(m));
-                                    let p_mult = p_slot
-                                        .map(|ps| self.effective_scales(ps).0)
-                                        .unwrap_or(height::VANILLA_SCALE);
-                                    best_partner = Some((p_addr, p_slot, p_mult, d2));
-                                }
-                            }
-                            if let Some((p_addr, p_slot, p_mult, _)) = best_partner {
-                                let _ = height::update_intimacy_auto_align(
-                                    slot, me_addr, p_addr, desired, p_slot, p_mult,
-                                );
-                            } else {
-                                height::decay_auto_align(slot);
-                            }
-                        } else {
-                            height::decay_auto_align(slot);
+                // Auto-align whenever the user enabled it AND this slot is NOT actively yielding to
+                // 1.00x (even if `yield_scale_in_intimacy` is ON, e.g. when `bbc-mods` leaves custom
+                // scale active during intimacy instead of locking `+0x5C/+0x6C` to `0.0`).
+                let slot_yielding = height::slot_yielding_active(slot);
+                let auto_align_on = self.sliders.auto_align_intimacy && !slot_yielding;
+                if auto_align_on && on_foot && !in_wardrobe_ui {
+                    let mut best_partner: Option<(usize, Option<usize>, f32, f32, f32)> = None;
+                    let mut check_candidate = |ped: &viper::Ped<'_>| {
+                        if !ped.is_alive() {
+                            return;
+                        }
+                        let p_addr = ped.entity().address();
+                        if p_addr == me_addr || p_addr < 0x1_0000 {
+                            return;
+                        }
+                        if ped.vehicle().ok().flatten().is_some() {
+                            return;
+                        }
+                        // Skip Wardrobe duplicate clones of the exact same model.
+                        let p_model = ped.model().ok();
+                        if p_model == me_model {
+                            return;
+                        }
+                        let Ok(pp) = ped.position() else { return };
+                        let dx = pp.x - cur[0];
+                        let dy = pp.y - cur[1];
+                        let dz = pp.z - cur[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 <= 2.50 * 2.50 && best_partner.is_none_or(|b| d2 < b.3) {
+                            let p_slot = p_model.and_then(|m| self.active_lead_slot(m));
+                            let p_mult = p_slot
+                                .map(|ps| self.effective_scales(ps).0)
+                                .unwrap_or(height::VANILLA_SCALE);
+                            let p_speed = ped.entity().speed().unwrap_or(0.0);
+                            best_partner = Some((p_addr, p_slot, p_mult, d2, p_speed));
+                        }
+                    };
+                    if let Ok(pl) = g.player() {
+                        check_candidate(&pl);
+                    }
+                    for ped in g.peds() {
+                        check_candidate(&ped);
+                    }
+                    if let Some((p_addr, p_slot, p_mult, d2, p_speed)) = best_partner {
+                        let anim_lock = self.bbc_anim_hints[slot].as_ref().and_then(|h| h.lock);
+                        let contact = height::update_intimacy_auto_align(
+                            slot, me_addr, p_addr, desired, p_slot, p_mult, my_speed, p_speed,
+                            anim_lock,
+                        );
+                        if contact == height::ActiveContact::None
+                            && d2 <= 1.35 * 1.35
+                            && now_ms.saturating_sub(self.auto_align_diag_ms[slot]) >= 5_000
+                        {
+                            self.auto_align_diag_ms[slot] = now_ms;
+                            let who = if slot == 0 { "Jason" } else { "Lucia" };
+                            viper::log!(
+                                "height: auto_align standby on {who} (scale={desired:.2}x, mode={}, d2={d2:.3}, spd={my_speed:.2}/{p_speed:.2}, partner={p_addr:#x}, on_foot={on_foot}, yielding={slot_yielding}, in_wardrobe_ui={in_wardrobe_ui})",
+                                self.sliders.align_contact_mode.label(),
+                            );
                         }
                     } else {
                         height::decay_auto_align(slot);
                     }
+                } else {
+                    height::decay_auto_align(slot);
+                }
 
-                    // Auto-reset manual Scene/Intimacy alignment once the scene ends (entering a
-                    // vehicle, opening Wardrobe, or walking > 1.25 m away with no active contact).
-                    if self.sliders.auto_reset_align_on_exit && height::has_align_offset(slot) {
-                        if let Ok(my_pos) = me.position() {
-                            let cur = [my_pos.x, my_pos.y, my_pos.z];
-                            let anchor = *self.align_anchor_pos[slot].get_or_insert(cur);
-                            let contact_active =
-                                height::active_auto_contact(slot) != height::ActiveContact::None;
-                            if height::should_auto_reset_align(
-                                anchor,
-                                cur,
-                                !on_foot,
-                                in_wardrobe,
-                                contact_active,
-                            ) {
-                                height::reset_align(slot);
-                                self.align_anchor_pos[slot] = None;
-                                let who = if slot == 0 { "Jason" } else { "Lucia" };
-                                viper::log!(
-                                    "height: auto-reset manual scene alignment to 0 cm on {who} after leaving scene"
-                                );
-                            }
-                        }
-                    } else if !height::has_align_offset(slot) {
+                // Live Auto-Align Targeting & Diagnostic HUD (when toggled ON in Scene alignment).
+                if self.align_hud
+                    && slot == self.slider_slot(g)
+                    && now_ms.saturating_sub(self.align_hud_last_ms) >= 250
+                {
+                    self.align_hud_last_ms = now_ms;
+                    let who = if slot == 0 { "Jason" } else { "Lucia" };
+                    let t = height::auto_align_telemetry(slot);
+                    let man = height::get_align_mm(slot);
+                    let clamp_tag = if t.clamped { " [CLAMPED!]" } else { "" };
+                    let scene_tag = if t.scene_paired { "PAIRED" } else { "FREE ROAM" };
+                    let src_line = if t.from_anim {
+                        let stage = self.bbc_anim_hints[slot]
+                            .as_ref()
+                            .map(|h| h.stage_name.as_str())
+                            .unwrap_or("?");
+                        format!("Source: ANIM LOCK (\"{stage}\")")
+                    } else if self.sliders.align_contact_mode != height::AlignContactMode::Auto {
+                        String::from("Source: MANUAL MODE LOCK")
+                    } else {
+                        String::from("Source: GEOMETRY")
+                    };
+                    let hud = format!(
+                        "Mode: {} -> {}\n{src_line}\n{who} {desired:.2}x | Scene: {scene_tag} (root {:.2}m)\nDists: Pel {:.2}m | Oral {:.2}m | Hand {:.2}m\nAuto: {:+}/{:+}/{:+} mm (max +/-{}){clamp_tag} | Man: {}",
+                        self.sliders.align_contact_mode.short_label(),
+                        t.contact.hud_label(),
+                        t.root_dist_mm as f32 * 0.001,
+                        t.dists_mm[0] as f32 * 0.001,
+                        t.dists_mm[1] as f32 * 0.001,
+                        t.dists_mm[2] as f32 * 0.001,
+                        t.applied_mm[0],
+                        t.applied_mm[1],
+                        t.applied_mm[2],
+                        height::AUTO_ALIGN_MAX_MM,
+                        height::format_align_cm(man),
+                    );
+                    let _ = g.help_text(&hud, 400);
+                }
+
+                // Auto-reset manual Scene/Intimacy alignment once the scene ends (entering a
+                // vehicle, opening Wardrobe, or walking > 1.25 m away with no active contact).
+                if self.sliders.auto_reset_align_on_exit && height::has_align_offset(slot) {
+                    let anchor = *self.align_anchor_pos[slot].get_or_insert(cur);
+                    let contact_active =
+                        height::active_auto_contact(slot) != height::ActiveContact::None;
+                    if height::should_auto_reset_align(
+                        anchor,
+                        cur,
+                        !on_foot,
+                        in_wardrobe_ui,
+                        contact_active,
+                    ) {
+                        height::reset_align(slot);
                         self.align_anchor_pos[slot] = None;
+                        let who = if slot == 0 { "Jason" } else { "Lucia" };
+                        viper::log!(
+                            "height: auto-reset manual scene alignment to 0 cm on {who} after leaving scene"
+                        );
                     }
+                } else if !height::has_align_offset(slot) {
+                    self.align_anchor_pos[slot] = None;
                 }
             }
             if !allow_yield {
@@ -6105,6 +8091,9 @@ impl Wardrobe {
             Row::action("Reset scale during intimacy")
                 .detail(yield_lbl)
                 .description("ON: temporarily yields Height & Head Scale to 1.00x during bbc-mods intimacy scenes so attached props stay aligned. OFF: keeps your custom Body & Head Scale even during intimacy scenes."),
+            Row::action("Scaled Hair Mode")
+                .detail(if height::hair_rigid_lbs() { "Rigid LBS" } else { "Live Physics" })
+                .description("Live Physics (default): keeps GPU strand hair flowing naturally while clearing invisible 1.0x shoulder colliders. Rigid LBS: disables strand sim completely."),
         ];
         for &(val, label) in height::CLASSIC_PRESETS {
             let mut r = Row::action(label).description(format!("Set {who}'s height to {label}."));
@@ -6119,6 +8108,23 @@ impl Wardrobe {
     fn height_edit_event(&mut self, g: &Game<'_>, menu: &mut Menu, row: usize) {
         let slot = self.slider_slot(g);
         let who = if slot == 0 { "Jason" } else { "Lucia" };
+        if row == 8 {
+            let next_rigid = !height::hair_rigid_lbs();
+            height::set_hair_rigid_lbs(next_rigid);
+            say(
+                g,
+                if next_rigid {
+                    "Scaled Hair Mode: Rigid LBS (strand sim off)"
+                } else {
+                    "Scaled Hair Mode: Live Physics (strand sim on)"
+                },
+            );
+            let updated = self.height_edit_page(g);
+            if let Some(p) = menu.page_mut() {
+                p.set_rows(updated.rows);
+            }
+            return;
+        }
         if row == 7 {
             let next_on = !self.sliders.yield_scale_in_intimacy;
             self.sliders.yield_scale_in_intimacy = next_on;
@@ -6154,7 +8160,7 @@ impl Wardrobe {
             4 => height::step(cur, 0.25),
             5 => height::step(cur, -0.25),
             6 => height::VANILLA_SCALE,
-            r if r >= 8 && r - 8 < height::CLASSIC_PRESETS.len() => height::CLASSIC_PRESETS[r - 8].0,
+            r if r >= 9 && r - 9 < height::CLASSIC_PRESETS.len() => height::CLASSIC_PRESETS[r - 9].0,
             _ => return,
         };
         self.native_height_preview = None;
@@ -6438,8 +8444,8 @@ impl Wardrobe {
         let auto_on = self.sliders.auto_align_intimacy;
         let auto_detail = if !auto_on {
             String::from("OFF")
-        } else if self.sliders.yield_scale_in_intimacy {
-            String::from("ON (set Yield OFF)")
+        } else if height::slot_yielding_active(slot) {
+            String::from("ON (Yielding to 1.00x)")
         } else {
             let contact = height::active_auto_contact(slot);
             if contact == height::ActiveContact::None {
@@ -6450,19 +8456,24 @@ impl Wardrobe {
         };
         let mode_lbl = self.sliders.align_contact_mode.label();
         let auto_reset_lbl = if self.sliders.auto_reset_align_on_exit { "ON" } else { "OFF" };
+        let hud_lbl = if self.align_hud { "ON" } else { "OFF" };
         let desc = format!(
-            "Manual fine-tune for {who}: {txt} (range +/-150 cm Z, +/-100 cm X/Y; stacks additively with Auto-align!). Bindable via VIper Launcher -> Appearance Menu -> Hotkeys."
+            "Manual fine-tune for {who}: {txt} (range +/-150 cm Z, +/-100 cm X/Y; stacks additively with Auto-align up to +/-{} cm!). Bindable via VIper Launcher -> Appearance Menu -> Hotkeys.",
+            height::AUTO_ALIGN_MAX_MM / 10
         );
         let rows = alloc::vec![
             Row::action("Auto-align scaled peds in intimacy")
                 .detail(auto_detail)
-                .description("ON (when 'Reset scale during intimacy' is OFF): detects live Pelvis<->Pelvis, Oral (Head<->Pelvis), and Hand<->Pelvis contact in vanilla space and smoothly aligns scaled characters. Stacks with manual X/Y/Z fine-tune below!"),
+                .description("ON: detects live Pelvis<->Pelvis, Oral (Head<->Pelvis), and Hand<->Pelvis contact in vanilla space and smoothly aligns scaled characters (up to +/-120 cm). Stacks with manual X/Y/Z fine-tune below!"),
             Row::action("Auto-align contact mode")
                 .detail(mode_lbl)
                 .description("Cycles contact anchor detection: Auto (Pelvis / Oral / Hand), Pelvis<->Pelvis, Oral (Mouth<->Pelvis), or Hand<->Pelvis."),
             Row::action("Auto-reset manual alignment on scene end")
                 .detail(auto_reset_lbl)
                 .description("ON (default): automatically clears manual X/Y/Z alignment back to 0 cm when walking > 1.25 m away after a scene, entering a vehicle, or opening the Wardrobe so you never stay stuck clipping into the ground."),
+            Row::action("Targeting & diagnostic HUD")
+                .detail(hud_lbl)
+                .description("Shows a live on-screen readout of active auto-align target, partner distance, bone gap (dx/dy/dz mm), applied auto-align offset vs max limit (with [CLAMPED!] indicator), and manual offset."),
             Row::action("Height Up +2 cm (Z+)").detail(txt.clone()).description(desc.clone()),
             Row::action("Height Down -2 cm (Z-)").detail(txt.clone()).description(desc.clone()),
             Row::action("Height Up +5 cm (fast)").detail(txt.clone()).description(desc.clone()),
@@ -6486,6 +8497,17 @@ impl Wardrobe {
                 self.sliders.auto_align_intimacy = !self.sliders.auto_align_intimacy;
                 self.sliders.sync_atomics();
                 self.write_sliders(g);
+                let slot = self.slider_slot(g);
+                let desired = self.effective_scales(slot).0;
+                viper::log!(
+                    "height: auto_align diag (enabled={}, yield_in_intimacy={}, mode={}, slot={}, scale={desired:.2}x, in_wardrobe_flag={}, shop_menu_ui={})",
+                    self.sliders.auto_align_intimacy,
+                    self.sliders.yield_scale_in_intimacy,
+                    self.sliders.align_contact_mode.label(),
+                    slot,
+                    wardrobe_native::is_in_wardrobe(),
+                    height::is_shop_menu_active(),
+                );
                 say(
                     g,
                     if self.sliders.auto_align_intimacy {
@@ -6499,6 +8521,17 @@ impl Wardrobe {
                 self.sliders.align_contact_mode = self.sliders.align_contact_mode.next();
                 self.sliders.sync_atomics();
                 self.write_sliders(g);
+                let slot = self.slider_slot(g);
+                let desired = self.effective_scales(slot).0;
+                viper::log!(
+                    "height: auto_align diag (enabled={}, yield_in_intimacy={}, mode={}, slot={}, scale={desired:.2}x, in_wardrobe_flag={}, shop_menu_ui={})",
+                    self.sliders.auto_align_intimacy,
+                    self.sliders.yield_scale_in_intimacy,
+                    self.sliders.align_contact_mode.label(),
+                    slot,
+                    wardrobe_native::is_in_wardrobe(),
+                    height::is_shop_menu_active(),
+                );
                 say(g, &format!("Auto-align contact mode: {}", self.sliders.align_contact_mode.label()));
             }
             2 => {
@@ -6513,17 +8546,29 @@ impl Wardrobe {
                     },
                 );
             }
-            3 => self.nudge_scene_align(g, 2, 20),
-            4 => self.nudge_scene_align(g, 2, -20),
-            5 => self.nudge_scene_align(g, 2, 50),
-            6 => self.nudge_scene_align(g, 2, -50),
-            7 => self.nudge_scene_align(g, 2, 150),
-            8 => self.nudge_scene_align(g, 2, -150),
-            9 => self.nudge_scene_align(g, 1, 20),
-            10 => self.nudge_scene_align(g, 1, -20),
-            11 => self.nudge_scene_align(g, 0, 20),
-            12 => self.nudge_scene_align(g, 0, -20),
-            13 => self.reset_scene_align(g),
+            3 => {
+                self.align_hud = !self.align_hud;
+                self.align_hud_last_ms = 0;
+                say(
+                    g,
+                    if self.align_hud {
+                        "Auto-align targeting HUD: ON"
+                    } else {
+                        "Auto-align targeting HUD: OFF"
+                    },
+                );
+            }
+            4 => self.nudge_scene_align(g, 2, 20),
+            5 => self.nudge_scene_align(g, 2, -20),
+            6 => self.nudge_scene_align(g, 2, 50),
+            7 => self.nudge_scene_align(g, 2, -50),
+            8 => self.nudge_scene_align(g, 2, 150),
+            9 => self.nudge_scene_align(g, 2, -150),
+            10 => self.nudge_scene_align(g, 1, 20),
+            11 => self.nudge_scene_align(g, 1, -20),
+            12 => self.nudge_scene_align(g, 0, 20),
+            13 => self.nudge_scene_align(g, 0, -20),
+            14 => self.reset_scene_align(g),
             _ => return,
         }
         let updated = self.align_edit_page(g);
@@ -6644,6 +8689,8 @@ impl Wardrobe {
         let cap = wardrobe_native::MAX_LEAVES_PER_CAT;
         let worn_now: Vec<Item> = self.current(g).map(|(_, items)| items).unwrap_or_default();
         let worn_hashes: BTreeSet<u32> = worn_now.iter().map(|i| i.hash).collect();
+        let worn_vec: Vec<u32> = worn_hashes.iter().copied().collect();
+        wardrobe_native::set_worn_hashes(&worn_vec);
 
         // 1. Worn Pieces (Remove): select any worn clothing/accessory item to take it off cleanly!
         {
@@ -6662,6 +8709,9 @@ impl Wardrobe {
                     }
                 }
             }
+            entries.push(wardrobe_native::NativeEntry::NakedOutfit {
+                label: String::from("Naked (Keep on Wardrobe Exit)"),
+            });
             entries.push(wardrobe_native::NativeEntry::StripAllClothing {
                 label: String::from("Strip All Clothing (Naked)"),
             });
@@ -6669,6 +8719,70 @@ impl Wardrobe {
                 label: String::from("Worn Pieces (Remove)"),
                 entries,
             });
+        }
+
+        // 1b. Standalone TOP-LEVEL `Body Studio` tab (1:1 `VICBBE` single-row horizontal L/R
+        //     sliders `[====----] +50%`, Preset Cycle, Save New/Save, Skin Normals, Uncapped, Reset)
+        //     for BOTH Lucia/Mandy/Vicki and Jason when external `vi_body.dll` is NOT installed!
+        let mut bs_entries = Vec::new();
+        if !sliders::external_body_mod_detected() {
+            self.load_vicbbe_presets(g);
+            let is_male = active_model == LEAD_MAN.hash();
+            let slot = if is_male { 0 } else { 1 };
+            let lead_sl = &self.sliders.leads[slot];
+            let uncapped = self.sliders.uncapped;
+            let active_preset = if lead_sl.active_preset.is_empty() {
+                "Vanilla Stock"
+            } else {
+                lead_sl.active_preset.as_str()
+            };
+            bs_entries.push(wardrobe_native::NativeEntry::BodyPresetCycle {
+                label: format!("Preset: {active_preset} (L/R)"),
+            });
+            bs_entries.push(wardrobe_native::NativeEntry::SaveNewBodyPreset {
+                label: String::from("Save New Preset"),
+            });
+            bs_entries.push(wardrobe_native::NativeEntry::SaveBodyPreset {
+                label: format!("Save Preset: {active_preset}"),
+            });
+            // ONE horizontal slider row per gender-matched morph channel (ZERO +/- buttons!)
+            let bs_cap = wardrobe_native::MAX_FLAT_TAB_LEAVES;
+            for (ci, ch) in sliders::CHANNELS.iter().enumerate() {
+                if bs_entries.len() + 3 >= bs_cap {
+                    break;
+                }
+                if (is_male && !ch.male) || (!is_male && !ch.female) {
+                    continue;
+                }
+                let (lo, hi) = ch.range(uncapped);
+                let v = lead_sl.get(ch.id).clamp(lo, hi);
+                let bar = wardrobe_native::slider_bar(v, lo, hi);
+                bs_entries.push(wardrobe_native::NativeEntry::BodySlider {
+                    label: format!("{}: {bar} {:+.0}%", ch.label, v * 100.0),
+                    channel_idx: ci,
+                });
+            }
+            bs_entries.push(wardrobe_native::NativeEntry::BodyNormalTierCycle {
+                label: format!("Skin Normals: {} (L/R)", lead_sl.normal_tier.label()),
+            });
+            bs_entries.push(wardrobe_native::NativeEntry::BodyUncappedToggle {
+                label: format!("Uncapped Range: {} (L/R)", if uncapped { "ON" } else { "OFF" }),
+            });
+            bs_entries.push(wardrobe_native::NativeEntry::ResetBodyStock {
+                label: String::from("Reset All Sliders to Stock"),
+            });
+        }
+
+        // 1c. Standalone TOP-LEVEL `Mandy and Vicki` tab (1:1 `bbc-mods`: ONLY the 33 Mandy & Vicki
+        //     mix-and-match outfits & pieces — Character Swap lives in Pause Menu -> Mod Settings!).
+        let mut mv_entries = Vec::new();
+        if !wardrobe_native::external_wardrobe_detected() && active_model != LEAD_MAN.hash() {
+            for (idx, e) in mandy_vicki::MV_CATALOG.iter().enumerate() {
+                mv_entries.push(wardrobe_native::NativeEntry::MandyVicki {
+                    label: String::from(e.label),
+                    idx,
+                });
+            }
         }
 
         // 2. Body & Genital Hair (Shave All + individual browsable styles & colors!).
@@ -7026,8 +9140,16 @@ impl Wardrobe {
             });
         }
 
-        categories.truncate(wardrobe_native::MAX_CATS);
+        categories.truncate(wardrobe_native::MAX_AM_CATS);
         self.native_categories = categories;
+        self.native_bs_entries = bs_entries;
+        self.native_mv_entries = mv_entries;
+        let show_naked = !sliders::external_body_mod_detected();
+        wardrobe_native::sync_standalone_tabs(
+            &self.native_bs_entries,
+            &self.native_mv_entries,
+            show_naked,
+        );
         wardrobe_native::sync_categories(&self.native_categories);
     }
 
@@ -7321,6 +9443,156 @@ impl Wardrobe {
     }
 
     /// Executes pending commands posted by `wardrobe_native` safely on VIper's script thread.
+    fn refresh_all_bs_slider_labels(&self, slot: usize) {
+        let lead = &self.sliders.leads[slot];
+        let uncapped = self.sliders.uncapped;
+        let active_preset = if lead.active_preset.is_empty() {
+            "Vanilla Stock"
+        } else {
+            lead.active_preset.as_str()
+        };
+        for (i, entry) in self.native_bs_entries.iter().enumerate() {
+            let text = match entry {
+                wardrobe_native::NativeEntry::BodyPresetCycle { .. } => {
+                    format!("Preset: {active_preset} (L/R)")
+                }
+                wardrobe_native::NativeEntry::SaveBodyPreset { .. } => {
+                    format!("Save Preset: {active_preset}")
+                }
+                wardrobe_native::NativeEntry::BodySlider { channel_idx, .. } => {
+                    if let Some(ch) = sliders::CHANNELS.get(*channel_idx) {
+                        let (lo, hi) = ch.range(uncapped);
+                        let v = lead.get(ch.id).clamp(lo, hi);
+                        let bar = wardrobe_native::slider_bar(v, lo, hi);
+                        format!("{}: {bar} {:+.0}%", ch.label, v * 100.0)
+                    } else {
+                        continue;
+                    }
+                }
+                wardrobe_native::NativeEntry::BodyNormalTierCycle { .. } => {
+                    format!("Skin Normals: {} (L/R)", lead.normal_tier.label())
+                }
+                wardrobe_native::NativeEntry::BodyUncappedToggle { .. } => {
+                    format!("Uncapped Range: {} (L/R)", if uncapped { "ON" } else { "OFF" })
+                }
+                _ => continue,
+            };
+            wardrobe_native::update_bs_row_label_live(i, &text);
+        }
+    }
+
+    fn handle_body_studio_step(&mut self, g: &Game<'_>, row: usize, right: bool) {
+        let Some(entry) = self.native_bs_entries.get(row).cloned() else {
+            return;
+        };
+        let model = g
+            .player()
+            .ok()
+            .and_then(|p| p.model().ok())
+            .map(|m| m.hash())
+            .unwrap_or(0);
+        let slot = if model == LEAD_MAN.hash() { 0 } else { 1 };
+        let is_male = slot == 0;
+        match entry {
+            wardrobe_native::NativeEntry::BodyPresetCycle { .. } => {
+                let presets = self.obody_preset_entries(is_male);
+                if presets.is_empty() {
+                    return;
+                }
+                let cur_name = &self.sliders.leads[slot].active_preset;
+                let cur_idx = presets
+                    .iter()
+                    .position(|(_, name, _, _)| name.eq_ignore_ascii_case(cur_name));
+                let next_idx = match cur_idx {
+                    Some(i) if right => (i + 1) % presets.len(),
+                    Some(i) => (i + presets.len() - 1) % presets.len(),
+                    None => 0,
+                };
+                let (_, name, is_starter, raw_idx) = presets[next_idx].clone();
+                if is_starter {
+                    if let Some(st) = sliders::STARTER_PRESETS.get(raw_idx) {
+                        self.sliders.leads[slot].apply_starter(st);
+                        if st.uncapped {
+                            self.sliders.uncapped = true;
+                        }
+                    }
+                } else if let Some(vp) = self.vicbbe_presets.get(raw_idx).cloned() {
+                    self.sliders.leads[slot].apply_vicbbe_preset(&vp);
+                    if vp.uncapped {
+                        self.sliders.uncapped = true;
+                    }
+                }
+                self.sliders.leads[slot].active_preset = name;
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+                if let Ok(me) = g.player() {
+                    let _ = sliders::apply_to_ped(
+                        me.entity().address(),
+                        is_male,
+                        self.sliders.uncapped,
+                        &self.sliders.leads[slot],
+                    );
+                }
+                self.refresh_all_bs_slider_labels(slot);
+            }
+            wardrobe_native::NativeEntry::BodySlider { channel_idx, .. } => {
+                let Some(ch) = sliders::CHANNELS.get(channel_idx) else {
+                    return;
+                };
+                let (lo, hi) = ch.range(self.sliders.uncapped);
+                let cur = self.sliders.leads[slot].get(ch.id);
+                let step = if right { 0.05 } else { -0.05 };
+                let next = (cur + step).clamp(lo, hi);
+                self.sliders.leads[slot].set(ch.id, next);
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+                if let Ok(me) = g.player() {
+                    let _ = sliders::apply_to_ped(
+                        me.entity().address(),
+                        is_male,
+                        self.sliders.uncapped,
+                        &self.sliders.leads[slot],
+                    );
+                }
+                let bar = wardrobe_native::slider_bar(next, lo, hi);
+                wardrobe_native::update_bs_row_label_live(
+                    row,
+                    &format!("{}: {bar} {:+.0}%", ch.label, next * 100.0),
+                );
+            }
+            wardrobe_native::NativeEntry::BodyNormalTierCycle { .. } => {
+                let tiers = [
+                    sliders::NormalTier::Auto,
+                    sliders::NormalTier::Smooth,
+                    sliders::NormalTier::Athletic,
+                    sliders::NormalTier::SixPackAbs,
+                    sliders::NormalTier::Heavy,
+                ];
+                let cur = self.sliders.leads[slot].normal_tier;
+                let idx = tiers.iter().position(|&t| t == cur).unwrap_or(0);
+                let next = if right {
+                    tiers[(idx + 1) % tiers.len()]
+                } else {
+                    tiers[(idx + tiers.len() - 1) % tiers.len()]
+                };
+                self.sliders.leads[slot].normal_tier = next;
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+                wardrobe_native::update_bs_row_label_live(
+                    row,
+                    &format!("Skin Normals: {} (L/R)", next.label()),
+                );
+            }
+            wardrobe_native::NativeEntry::BodyUncappedToggle { .. } => {
+                self.sliders.uncapped = !self.sliders.uncapped;
+                self.sliders.sync_atomics();
+                self.write_sliders(g);
+                self.refresh_all_bs_slider_labels(slot);
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn tick_native_wardrobe(&mut self, g: &Game<'_>) {
         if wardrobe_native::take_external_commit() {
             self.native_committed = None;
@@ -7446,15 +9718,53 @@ impl Wardrobe {
                         );
                     }
                 }
+                wardrobe_native::PendingCommand::BodyStudioStep { row, right } => {
+                    self.handle_body_studio_step(g, row, right);
+                }
+                wardrobe_native::PendingCommand::EquipNaked => {
+                    if let Ok((who, base)) = self.current(g) {
+                        let model = g
+                            .player()
+                            .ok()
+                            .and_then(|p| p.model().ok())
+                            .map(|m| m.hash())
+                            .unwrap_or(0);
+                        let items: Vec<Item> = base
+                            .iter()
+                            .copied()
+                            .filter(|old| {
+                                self.by_hash
+                                    .get(&old.hash)
+                                    .is_none_or(|&pi| self.pieces[pi].body)
+                            })
+                            .collect();
+                        let filtered = self.apply_cbbe_compat_filter(&base, items);
+                        self.native_preview_base = Some((who, filtered.clone()));
+                        if model != 0 {
+                            self.native_committed = Some((model, filtered.clone()));
+                        }
+                        let _ = self.change(
+                            g,
+                            who,
+                            &base,
+                            filtered,
+                            String::from("Outfits -> Naked equipped (keep-on-exit armed)"),
+                        );
+                    }
+                }
                 wardrobe_native::PendingCommand::Preview { cat, idx }
                 | wardrobe_native::PendingCommand::Commit { cat, idx } => {
                     let commit = matches!(cmd, wardrobe_native::PendingCommand::Commit { .. });
-                    let Some(entry) = self
-                        .native_categories
-                        .get(cat)
-                        .and_then(|c| c.entries.get(idx))
-                        .cloned()
-                    else {
+                    let Some(entry) = (if cat == wardrobe_native::CAT_IDX_BS {
+                        self.native_bs_entries.get(idx).cloned()
+                    } else if cat == wardrobe_native::CAT_IDX_MV {
+                        self.native_mv_entries.get(idx).cloned()
+                    } else {
+                        self.native_categories
+                            .get(cat)
+                            .and_then(|c| c.entries.get(idx))
+                            .cloned()
+                    }) else {
                         continue;
                     };
                     if !commit && !entry.preview_on_hover() {
@@ -7651,7 +9961,8 @@ impl Wardrobe {
                                 let _ = self.change(g, who, src, filtered, what);
                             }
                         }
-                        wardrobe_native::NativeEntry::StripAllClothing { .. } => {
+                        wardrobe_native::NativeEntry::StripAllClothing { .. }
+                        | wardrobe_native::NativeEntry::NakedOutfit { .. } => {
                             if commit {
                                 let items: Vec<Item> = base
                                     .iter()
@@ -7672,7 +9983,173 @@ impl Wardrobe {
                                     who,
                                     &base,
                                     filtered,
-                                    String::from("Wardrobe: stripped all clothing"),
+                                    String::from("Wardrobe: Naked equipped (keep-on-exit armed)"),
+                                );
+                            }
+                        }
+                        wardrobe_native::NativeEntry::BodyPreset { preset_idx, .. } => {
+                            if let Some(preset) = sliders::STARTER_PRESETS.get(preset_idx) {
+                                let slot = if model == LEAD_MAN.hash() { 0 } else { 1 };
+                                let mut preview = self.sliders.leads[slot].clone();
+                                preview.apply_starter(preset);
+                                let uncapped = self.sliders.uncapped || preset.uncapped;
+                                if let Ok(me) = g.player() {
+                                    let _ = sliders::apply_to_ped(
+                                        me.entity().address(),
+                                        slot == 0,
+                                        uncapped,
+                                        &preview,
+                                    );
+                                }
+                                if commit {
+                                    if preset.uncapped {
+                                        self.sliders.uncapped = true;
+                                    }
+                                    self.sliders.leads[slot] = preview;
+                                    self.sliders.sync_atomics();
+                                    self.write_sliders(g);
+                                    say(g, &format!("Body Studio: applied {}", preset.name));
+                                }
+                            }
+                        }
+                        wardrobe_native::NativeEntry::VicbbePreset { idx, .. } => {
+                            if let Some(vp) = self.vicbbe_presets.get(idx).cloned() {
+                                let slot = if model == LEAD_MAN.hash() { 0 } else { 1 };
+                                let mut preview = self.sliders.leads[slot].clone();
+                                preview.apply_vicbbe_preset(&vp);
+                                let uncapped = self.sliders.uncapped || vp.uncapped;
+                                if let Ok(me) = g.player() {
+                                    let _ = sliders::apply_to_ped(
+                                        me.entity().address(),
+                                        slot == 0,
+                                        uncapped,
+                                        &preview,
+                                    );
+                                }
+                                if commit {
+                                    if vp.uncapped {
+                                        self.sliders.uncapped = true;
+                                    }
+                                    self.sliders.leads[slot] = preview;
+                                    self.sliders.sync_atomics();
+                                    self.write_sliders(g);
+                                    say(g, &format!("Body Studio: applied {}", vp.name));
+                                }
+                            }
+                        }
+                        wardrobe_native::NativeEntry::NormalTier { tier, .. } => {
+                            if commit {
+                                let slot = if model == LEAD_MAN.hash() { 0 } else { 1 };
+                                self.sliders.leads[slot].normal_tier = tier;
+                                self.sliders.sync_atomics();
+                                self.write_sliders(g);
+                                say(g, &format!("Skin Normals: {}", tier.label()));
+                            }
+                        }
+                        wardrobe_native::NativeEntry::BodyPresetCycle { .. } => {
+                            if commit {
+                                self.handle_body_studio_step(g, idx, true);
+                            }
+                        }
+                        wardrobe_native::NativeEntry::BodySlider { .. } => {
+                            if commit {
+                                self.handle_body_studio_step(g, idx, true);
+                            }
+                        }
+                        wardrobe_native::NativeEntry::BodyNormalTierCycle { .. } => {
+                            if commit {
+                                self.handle_body_studio_step(g, idx, true);
+                            }
+                        }
+                        wardrobe_native::NativeEntry::BodyUncappedToggle { .. } => {
+                            if commit {
+                                self.handle_body_studio_step(g, idx, true);
+                            }
+                        }
+                        wardrobe_native::NativeEntry::SaveNewBodyPreset { .. }
+                        | wardrobe_native::NativeEntry::SaveBodyPreset { .. } => {
+                            if commit {
+                                let slot = if model == LEAD_MAN.hash() { 0 } else { 1 };
+                                let is_male = slot == 0;
+                                let who = if is_male { "jason" } else { "lucia" };
+                                let n = self.vicbbe_presets.len() + 1;
+                                let name = format!("{} Custom #{n}", if is_male { "Jason" } else { "Lucia" });
+                                let filename = format!("cbbe_presets/custom_{who}_{n}.json");
+                                let json = sliders::serialize_vicbbe_json(
+                                    &name,
+                                    is_male,
+                                    self.sliders.uncapped,
+                                    &self.sliders.leads[slot],
+                                );
+                                if g.write_mod_file(&filename, json.as_bytes()).is_ok() {
+                                    self.sliders.leads[slot].active_preset = name.clone();
+                                    self.write_sliders(g);
+                                    self.load_vicbbe_presets(g);
+                                    wardrobe_native::update_bs_row_label_live(
+                                        idx,
+                                        &format!("SAVED: {name}!"),
+                                    );
+                                    say(g, &format!("Body Studio: saved {name}"));
+                                }
+                            }
+                        }
+                        wardrobe_native::NativeEntry::ResetBodyStock { .. } => {
+                            if commit {
+                                let slot = if model == LEAD_MAN.hash() { 0 } else { 1 };
+                                self.sliders.leads[slot].clear();
+                                self.sliders.sync_atomics();
+                                self.write_sliders(g);
+                                if let Ok(me) = g.player() {
+                                    let _ = sliders::apply_to_ped(
+                                        me.entity().address(),
+                                        slot == 0,
+                                        self.sliders.uncapped,
+                                        &self.sliders.leads[slot],
+                                    );
+                                }
+                                self.refresh_all_bs_slider_labels(slot);
+                                say(g, "Body Studio: reset sliders to Stock");
+                            }
+                        }
+                        wardrobe_native::NativeEntry::CharacterSwap { target, .. } => {
+                            if commit {
+                                self.swap_female_character(g, target);
+                            }
+                        }
+                        wardrobe_native::NativeEntry::MandyVicki { idx, .. } => {
+                            if let Some(mv) = mandy_vicki::MV_CATALOG.get(idx) {
+                                let mut items: Vec<Item> = if mv.full_outfit {
+                                    base.iter()
+                                        .copied()
+                                        .filter(|old| {
+                                            self.by_hash
+                                                .get(&old.hash)
+                                                .is_none_or(|&pi| self.pieces[pi].body)
+                                        })
+                                        .collect()
+                                } else {
+                                    base.clone()
+                                };
+                                for &h in mv.pieces {
+                                    items.retain(|it| it.hash != h);
+                                    items.push(Item {
+                                        hash: h,
+                                        variant: mandy_vicki::BASE_VARIANT,
+                                    });
+                                }
+                                let filtered = self.apply_cbbe_compat_filter(&base, items);
+                                if commit {
+                                    self.native_preview_base = Some((who, filtered.clone()));
+                                    if model != 0 {
+                                        self.native_committed = Some((model, filtered.clone()));
+                                    }
+                                }
+                                let _ = self.change(
+                                    g,
+                                    who,
+                                    &base,
+                                    filtered,
+                                    format!("Wardrobe: {}", mv.label),
                                 );
                             }
                         }
@@ -7866,6 +10343,23 @@ impl MenuHandler for Wardrobe {
             Event::Selected { page: ALIGN_EDIT, row } => self.align_edit_event(g, menu, row),
             Event::Selected { page: FACE_SCULPT, row } => self.face_sculpt_event(g, menu, row),
             Event::Selected { page: FACE_SCULPT_EDIT, row } => self.face_sculpt_edit_event(g, menu, row),
+            Event::Selected { page: OBODY_LIVE, row } => self.obody_live_event(g, menu, row),
+            Event::Moved { page: OBODY_LIVE, row } => self.obody_live_moved(g, row),
+            Event::Left { page: OBODY_LIVE } => self.close_obody_session(g),
+            Event::Selected { page: OBODY_SETTINGS, row } => self.obody_settings_event(g, menu, row),
+            Event::Moved { page: OBODY_SLIDERS, row } => {
+                if let Some(&idx) = self.obody_slider_channels.get(row) {
+                    self.obody_slider_idx = idx;
+                }
+            }
+            Event::Side { page: OBODY_SLIDERS, right } => self.obody_sliders_side(g, menu, right),
+            Event::Selected { page: OBODY_SLIDERS, row } => {
+                if let (Some(t), Some(&idx)) = (self.obody_target.clone(), self.obody_slider_channels.get(row)) {
+                    self.obody_slider_idx = idx;
+                    menu.push(self.obody_slider_edit_page(&t, idx));
+                }
+            }
+            Event::Selected { page: OBODY_SLIDER_EDIT, row } => self.obody_slider_edit_event(g, menu, row),
             Event::Selected { page: at, row } if (CUSTOM..CUSTOM_END).contains(&at) => {
                 self.custom_event(g, menu, (at - CUSTOM) as usize, row)?;
             }
@@ -8068,6 +10562,57 @@ impl MenuHandler for Wardrobe {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn phone_clothes_categories_render_before_the_first_piece_and_restore_on_back() {
+        let mut menu = Menu::new();
+        menu.open(page(MAIN, "Appearance", vec![Row::submenu("Clothes")]));
+        let rows = CLOTHES_ROWS.iter().map(|(_, label, _)| Row::submenu(*label)).collect();
+        menu.push(page(CLOTHES, "Clothes", rows));
+        assert!(clothes_page(CLOTHES, Group::All));
+        claim_clothes_page(menu.page_mut().unwrap());
+        assert!(menu.view().is_none());
+        for row in 1..=3 {
+            assert_eq!(menu.input(Input::Down), Some(Event::Moved { page: CLOTHES, row }));
+        }
+        let p = menu.page_mut().unwrap();
+        assert!(clothes_view(p).rows.lines().nth(3).unwrap().starts_with("All clothing\t"));
+        restore_phone_page(p);
+        assert_eq!(menu.view().unwrap().position, 4);
+        assert!(clothes_page(TREE, Group::Components));
+        let mut tree = page(TREE, "Clothing", (0..20).map(|i| Row::submenu(format!("Item {i}"))).collect());
+        tree.select(19);
+        let view = clothes_view(&tree);
+        assert_eq!(view.highlighted, screen::ROWS as i32 - 1);
+        assert_eq!(view.rows.lines().count(), screen::ROWS);
+        menu.push(tree.drawn_by_mod());
+        assert_eq!(menu.input(Input::Back), Some(Event::Left { page: TREE }));
+        assert_eq!(menu.page().unwrap().selected(), 3);
+        claim_clothes_page(menu.page_mut().unwrap());
+        assert_eq!(menu.input(Input::Back), Some(Event::Left { page: CLOTHES }));
+        assert!(menu.view().is_some());
+        assert!(!clothes_page(MAIN, Group::Components));
+        assert!(!clothes_page(SHOP, Group::Components));
+        assert!(clothes_page(TREE, Group::Body));
+        assert!(clothes_page(TREE, Group::BodyShape));
+        assert!(clothes_page(BODY_MENU, Group::All));
+        assert!(clothes_page(HEIGHT_EDIT, Group::All));
+        assert!(clothes_page(HEAD_SCALE_EDIT, Group::All));
+        assert!(clothes_page(FACE_SCULPT, Group::All));
+        assert!(clothes_page(ALIGN_EDIT, Group::All));
+        assert!(clothes_page(WORN, Group::All));
+        assert!(clothes_page(SETS, Group::All));
+        assert!(clothes_page(IDS, Group::All));
+        assert!(clothes_page(LIST, Group::All));
+        assert!(clothes_page(LIST, Group::Ids));
+        assert!(clothes_page(LIST, Group::Body));
+        let mut search_page = page(SETS, "Outfits", vec![Row::action("Suit"), Row::toggle("Uncapped", true)]).with_search();
+        search_page.search = Some("su".into());
+        let sv = clothes_view(&search_page);
+        assert_eq!(sv.search, "su");
+        assert!(sv.hints.contains("Type to search"));
+        assert!(sv.rows.lines().nth(1).unwrap().starts_with("Uncapped\tON\t"));
+    }
 
     fn piece(hash: u32, kind_hash: u32, body: bool, slot: Slot) -> Piece {
         Piece {
@@ -8953,5 +11498,16 @@ FC5DB08D||clothes
             }
             other => panic!("expected Piece second, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn obody_pad_button_parser_supports_xbox_and_ps_aliases() {
+        assert_eq!(obody::parse_pad_button("LB"), viper::pad::BTN_LB);
+        assert_eq!(obody::parse_pad_button("l1"), viper::pad::BTN_LB);
+        assert_eq!(obody::parse_pad_button("DPAD_DOWN"), viper::pad::BTN_DPAD_DOWN);
+        assert_eq!(obody::parse_pad_button("Triangle"), viper::pad::BTN_Y);
+        assert_eq!(obody::parse_pad_button("Cross"), viper::pad::BTN_A);
+        assert_eq!(obody::parse_pad_button("none"), 0);
+        assert_eq!(obody::parse_pad_button(""), 0);
     }
 }
