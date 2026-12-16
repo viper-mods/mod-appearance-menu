@@ -505,7 +505,26 @@ static BS_ROW_HASH: [AtomicU32; MAX_FLAT_TAB_LEAVES] =
     [const { AtomicU32::new(0) }; MAX_FLAT_TAB_LEAVES];
 static BS_ROW_DIRTY: [AtomicBool; MAX_FLAT_TAB_LEAVES] =
     [const { AtomicBool::new(false) }; MAX_FLAT_TAB_LEAVES];
+/// Safe borrowed `ItemRef` pool ceiling per synthetic leaf (matches `bbc-mods/wardrobe.rs:1730`).
+/// Combined with `INJECT_APPEARANCE_MENU_TAB = false` (injecting ONLY `Body Studio` + `Mandy and Vicki`
+/// + `Outfits -> Naked` = <= 76 active leaves), total synthetic `ItemRef`s is <= 4,864 — 66x below
+/// `beta.39`'s 320,628 overflow and 10x below GTA VI's `+0x690555 <- +0x51a437c` SHOP_MENU cap!
+pub const MAX_POOL: usize = 64;
+/// Per-vanilla-tab sampling budget when filling the fallback pool (distributes owned starter items
+/// evenly across Tops, Bottoms, Footwear, Accessories, and Outfits for BOTH Lucia and Jason).
+pub const PER_TAB_BUDGET: usize = 12;
+/// Exact 1:1 `VICBBE` + `bbc-mods` Wardrobe layout: ONLY inject `Body Studio`, `Mandy and Vicki`,
+/// and `Outfits -> Naked` into Safehouse Wardrobe (never the 848-entry `Appearance Menu` tab, which
+/// overflowed GTA VI's `SHOP_MENU` node & `ItemRef` pool at `+0x690555` / `rbx = 0x2038`!).
+pub const INJECT_APPEARANCE_MENU_TAB: bool = false;
+/// Hard ceiling on total synthetic leaf nodes injected into any single Wardrobe catalog (`48 + 48 + 1`).
+pub const MAX_SYNTHETIC_LEAVES_PER_CATALOG: usize = MAX_FLAT_TAB_LEAVES * 2 + 1;
+/// Hard ceiling on total synthetic `ItemRef`s across all injected leaves in any single catalog.
+pub const MAX_SYNTHETIC_ITEM_REFS_PER_CATALOG: usize = MAX_SYNTHETIC_LEAVES_PER_CATALOG * MAX_POOL;
+
 static BS_LEAF_NODE_PTRS: [[AtomicUsize; MAX_FLAT_TAB_LEAVES]; 2] =
+    [const { [const { AtomicUsize::new(0) }; MAX_FLAT_TAB_LEAVES] }; 2];
+static MV_LEAF_NODE_PTRS: [[AtomicUsize; MAX_FLAT_TAB_LEAVES]; 2] =
     [const { [const { AtomicUsize::new(0) }; MAX_FLAT_TAB_LEAVES] }; 2];
 static BS_LAST_ROW_TEXT: crate::upstream_rva::TryMutex<[[u8; LABEL_CAP]; MAX_FLAT_TAB_LEAVES]> =
     crate::upstream_rva::TryMutex::new([[0u8; LABEL_CAP]; MAX_FLAT_TAB_LEAVES]);
@@ -969,7 +988,12 @@ pub fn set_enabled(on: bool) {
         ACTIVE_CAT.store(u32::MAX, Ordering::Release);
         PREVIEW_DIRTY.store(false, Ordering::Release);
         set_tab_visibility(false);
-    } else if TREE_INJECTED.load(Ordering::Acquire) && CAT_COUNT.load(Ordering::Acquire) > 0 {
+    } else if TREE_INJECTED.load(Ordering::Acquire)
+        && (SHOW_BS_TAB.load(Ordering::Acquire)
+            || SHOW_MV_TAB.load(Ordering::Acquire)
+            || SHOW_NAKED_OUTFIT.load(Ordering::Acquire)
+            || (INJECT_APPEARANCE_MENU_TAB && CAT_COUNT.load(Ordering::Acquire) > 0))
+    {
         set_tab_visibility(true);
     }
 }
@@ -1022,7 +1046,7 @@ pub fn sync_categories(categories: &[NativeCategory]) {
     }
     CAT_COUNT.store(cat_n as u32, Ordering::Release);
     update_injected_counts(cat_n);
-    if TREE_INJECTED.load(Ordering::Acquire) && cat_n > 0 {
+    if INJECT_APPEARANCE_MENU_TAB && TREE_INJECTED.load(Ordering::Acquire) && cat_n > 0 {
         let sig = ((cat_n as u64) << 32) | (total_leaves as u64);
         if LAST_LOGGED_SYNC_SIG.swap(sig, Ordering::AcqRel) != sig {
             #[cfg(not(test))]
@@ -1030,9 +1054,8 @@ pub fn sync_categories(categories: &[NativeCategory]) {
                 "wardrobe_native: synced {cat_n} categories ({total_leaves} entries) into live Wardrobe tree"
             );
         }
-        #[cfg(test)]
-        let _ = total_leaves;
     }
+    let _ = total_leaves;
 }
 
 /// Syncs the standalone top-level Safehouse Wardrobe tabs (`Body Studio`, `Mandy and Vicki`)
@@ -1183,7 +1206,7 @@ fn set_tab_visibility(show: bool) {
     let catalog = LAST_WARDROBE_CAT.load(Ordering::Acquire);
     let show_bs = show && SHOW_BS_TAB.load(Ordering::Acquire);
     let show_mv = show && SHOW_MV_TAB.load(Ordering::Acquire) && catalog == CAT_WARDROBE;
-    let show_am = show && CAT_COUNT.load(Ordering::Acquire) > 0;
+    let show_am = INJECT_APPEARANCE_MENU_TAB && show && CAT_COUNT.load(Ordering::Acquire) > 0;
     let show_naked = show && SHOW_NAKED_OUTFIT.load(Ordering::Acquire);
 
     // SAFETY: `wn_ptr` and `OUTFITS_NODE_PTR` are verified live `CatalogNode`s.
@@ -1299,37 +1322,46 @@ fn refresh_live_tab_indices() {
 }
 
 fn update_injected_counts(cat_count: usize) {
-    let tab_ptr = AM_TAB_NODE_PTR.load(Ordering::Acquire);
-    if tab_ptr >= 0x1_0000 {
-        let clamped_cats = cat_count.min(MAX_AM_CATS) as u16;
-        // SAFETY: `tab_ptr`, `BS_TAB_NODE_PTR`, `MV_TAB_NODE_PTR`, and `CAT_NODE_PTRS[ci]` are
-        // our leaked static `CatalogNode`s with fixed capacities `MAX_AM_CATS` / `MAX_LEAVES_PER_CAT`.
-        unsafe {
-            for ci in 0..MAX_AM_CATS {
-                let cp = CAT_NODE_PTRS[ci].load(Ordering::Acquire);
-                if cp >= 0x1_0000 {
-                    let cn = &mut *(cp as *mut CatalogNode);
-                    cn.num_kids = (CAT_LEAF_COUNTS[ci].load(Ordering::Acquire) as usize)
-                        .min(MAX_LEAVES_PER_CAT) as u16;
-                }
-            }
-            let bs_ptr = BS_TAB_NODE_PTR.load(Ordering::Acquire);
+    if !TREE_INJECTED.load(Ordering::Acquire) {
+        return;
+    }
+    let bs_n = (CAT_LEAF_COUNTS[CAT_IDX_BS].load(Ordering::Acquire) as usize)
+        .min(MAX_FLAT_TAB_LEAVES) as u16;
+    let mv_n = (CAT_LEAF_COUNTS[CAT_IDX_MV].load(Ordering::Acquire) as usize)
+        .min(MAX_FLAT_TAB_LEAVES) as u16;
+    // SAFETY: `CAT_SLOT_BS`, `CAT_SLOT_MV`, `AM_TAB_NODE_PTR`, and `CAT_NODE_PTRS[ci]` are
+    // our leaked static `CatalogNode`s with fixed capacities `MAX_FLAT_TAB_LEAVES` / `MAX_AM_CATS`.
+    unsafe {
+        for slot in 0..2 {
+            let bs_ptr = CAT_SLOT_BS[slot].load(Ordering::Acquire);
             if bs_ptr >= 0x1_0000 {
                 let bn = &mut *(bs_ptr as *mut CatalogNode);
-                bn.num_kids = (CAT_LEAF_COUNTS[CAT_IDX_BS].load(Ordering::Acquire) as usize)
-                    .min(MAX_LEAVES_PER_CAT) as u16;
+                bn.num_kids = bs_n;
             }
-            let mv_ptr = MV_TAB_NODE_PTR.load(Ordering::Acquire);
+            let mv_ptr = CAT_SLOT_MV[slot].load(Ordering::Acquire);
             if mv_ptr >= 0x1_0000 {
                 let mn = &mut *(mv_ptr as *mut CatalogNode);
-                mn.num_kids = (CAT_LEAF_COUNTS[CAT_IDX_MV].load(Ordering::Acquire) as usize)
-                    .min(MAX_LEAVES_PER_CAT) as u16;
+                mn.num_kids = mv_n;
             }
-            let tn = &mut *(tab_ptr as *mut CatalogNode);
-            tn.num_kids = clamped_cats;
         }
-        set_tab_visibility(ENABLED.load(Ordering::Acquire));
+        if INJECT_APPEARANCE_MENU_TAB {
+            let tab_ptr = AM_TAB_NODE_PTR.load(Ordering::Acquire);
+            if tab_ptr >= 0x1_0000 {
+                let clamped_cats = cat_count.min(MAX_AM_CATS) as u16;
+                for ci in 0..MAX_AM_CATS {
+                    let cp = CAT_NODE_PTRS[ci].load(Ordering::Acquire);
+                    if cp >= 0x1_0000 {
+                        let cn = &mut *(cp as *mut CatalogNode);
+                        cn.num_kids = (CAT_LEAF_COUNTS[ci].load(Ordering::Acquire) as usize)
+                            .min(MAX_LEAVES_PER_CAT) as u16;
+                    }
+                }
+                let tn = &mut *(tab_ptr as *mut CatalogNode);
+                tn.num_kids = clamped_cats;
+            }
+        }
     }
+    set_tab_visibility(ENABLED.load(Ordering::Acquire));
 }
 
 /// Removes ONLY `TXT_TAB_AM` from `NODE_WARDROBE.kids` cleanly on mod unload (preserving any
@@ -3627,8 +3659,7 @@ mod runtime {
         core::ptr::null()
     }
 
-    const MAX_POOL: usize = 512;
-    const PER_TAB_BUDGET: usize = 80;
+    // Use module-level `MAX_POOL` (64) & `PER_TAB_BUDGET` (12) so every leaf stays strictly bounded.
 
     fn collect_worn_and_fallback_refs(
         node_ptr: usize,
@@ -3859,6 +3890,13 @@ mod runtime {
                                         cn.num_items = pool_len;
                                         cn.cap_items = pool_len;
                                     }
+                                    let mp = MV_LEAF_NODE_PTRS[slot][li].load(Ordering::Acquire);
+                                    if valid_ptr(mp) {
+                                        let mn = &mut *(mp as *mut CatalogNode);
+                                        mn.items = pool_ptr;
+                                        mn.num_items = pool_len;
+                                        mn.cap_items = pool_len;
+                                    }
                                 }
                                 let np = CAT_SLOT_NAKED[slot].load(Ordering::Acquire);
                                 if valid_ptr(np) {
@@ -3967,11 +4005,11 @@ mod runtime {
                 }
             }
         }
-        if existing_am != 0 {
+        if existing_bs != 0 {
             WARDROBE_NODE_PTR.store(wardrobe_ptr, Ordering::Release);
-            AM_TAB_NODE_PTR.store(existing_am, Ordering::Release);
-            if existing_bs != 0 {
-                BS_TAB_NODE_PTR.store(existing_bs, Ordering::Release);
+            BS_TAB_NODE_PTR.store(existing_bs, Ordering::Release);
+            if existing_am != 0 {
+                AM_TAB_NODE_PTR.store(existing_am, Ordering::Release);
             }
             if existing_mv != 0 {
                 MV_TAB_NODE_PTR.store(existing_mv, Ordering::Release);
@@ -3985,14 +4023,14 @@ mod runtime {
         }
         if valid_ptr(donor_tab) {
             tab_meta = rd::<[u8; 13]>(donor_tab + 4).unwrap_or(FALLBACK_TAB_META);
-            subcat_meta = find_subcat_meta(donor_tab).unwrap_or(FALLBACK_SUBCAT_META);
             leaf_meta = find_leaf_meta(donor_tab, 0).unwrap_or(FALLBACK_LEAF_META);
         }
 
-        // Verbatim `VICBBE::build_pool_and_leaf_meta`:
+        // Exact 1:1 `VICBBE` + `bbc-mods` pool construction (capped at `MAX_POOL = 64`):
         // 1) Prioritize live currently-worn items (100% guaranteed owned so GTA VI's SHOP_MENU NEVER
         //    hides our tabs or `Outfits -> Naked`!),
-        // 2) Sample start/middle/end across ALL vanilla tabs (skipping `NODE_ONE_PIECES`) up to `MAX_POOL = 512`.
+        // 2) Sample start/middle/end evenly across ALL vanilla tabs (skipping `NODE_ONE_PIECES`) up
+        //    to `MAX_POOL = 64` so total synthetic `ItemRef`s stays <= 4,864 (66x below `beta.39`!).
         let (pool, worn_total, worn_hits) =
             build_pool_for_wardrobe(wardrobe_ptr, w_kids, w_num as usize, outfits_ptr);
         if pool.is_empty() {
@@ -4005,76 +4043,7 @@ mod runtime {
         let pool_leaked: &'static mut [[u8; 0x18]] = Box::leak(pool.into_boxed_slice());
         let pool_ptr = pool_leaked.as_mut_ptr() as *mut u8;
 
-        let build_leaf_ptr_array = |ci: usize| -> *mut *mut CatalogNode {
-            let mut leaves: Vec<CatalogNode> = Vec::with_capacity(MAX_LEAVES_PER_CAT);
-            for li in 0..MAX_LEAVES_PER_CAT {
-                leaves.push(CatalogNode {
-                    hash: leaf_hash(ci, li),
-                    meta: leaf_meta,
-                    _pad0: [0; 7],
-                    kids: core::ptr::null_mut(),
-                    num_kids: 0,
-                    cap_kids: 0,
-                    _pad1: 0,
-                    items: pool_ptr,
-                    num_items: pool_len,
-                    cap_items: pool_len,
-                    _pad2: 0,
-                });
-            }
-            let leaves_leaked: &'static mut [CatalogNode] = Box::leak(leaves.into_boxed_slice());
-            let mut leaf_ptrs: Vec<*mut CatalogNode> = Vec::with_capacity(MAX_LEAVES_PER_CAT);
-            for node in leaves_leaked.iter_mut() {
-                leaf_ptrs.push(node as *mut CatalogNode);
-            }
-            Box::leak(leaf_ptrs.into_boxed_slice()).as_mut_ptr()
-        };
-
-        // 1. Build 2-level browsable tree under `TXT_TAB_AM` (`0..MAX_AM_CATS`).
-        let mut cat_ptrs: Vec<*mut CatalogNode> = Vec::with_capacity(MAX_AM_CATS);
-        let mut total_leaves = 0usize;
-        for ci in 0..MAX_AM_CATS {
-            let leaf_ptrs_raw = build_leaf_ptr_array(ci);
-            let leaf_count = (CAT_LEAF_COUNTS[ci].load(Ordering::Acquire) as usize)
-                .min(MAX_LEAVES_PER_CAT) as u16;
-            total_leaves += usize::from(leaf_count);
-            let cat_node: &'static mut CatalogNode = Box::leak(Box::new(CatalogNode {
-                hash: cat_hash(ci),
-                meta: subcat_meta,
-                _pad0: [0; 7],
-                kids: leaf_ptrs_raw,
-                num_kids: leaf_count,
-                cap_kids: MAX_LEAVES_PER_CAT as u16,
-                _pad1: 0,
-                items: core::ptr::null_mut(),
-                num_items: 0,
-                cap_items: 0,
-                _pad2: 0,
-            }));
-            let cp = cat_node as *mut CatalogNode;
-            CAT_NODE_PTRS[ci].store(cp as usize, Ordering::Release);
-            cat_ptrs.push(cp);
-        }
-        let cat_ptrs_leaked: &'static mut [*mut CatalogNode] =
-            Box::leak(cat_ptrs.into_boxed_slice());
-
-        let active_cats = (CAT_COUNT.load(Ordering::Acquire) as usize).min(MAX_AM_CATS) as u16;
-        let tab_node: &'static mut CatalogNode = Box::leak(Box::new(CatalogNode {
-            hash: TXT_TAB_AM,
-            meta: tab_meta,
-            _pad0: [0; 7],
-            kids: cat_ptrs_leaked.as_mut_ptr(),
-            num_kids: active_cats,
-            cap_kids: MAX_AM_CATS as u16,
-            _pad1: 0,
-            items: core::ptr::null_mut(),
-            num_items: 0,
-            cap_items: 0,
-            _pad2: 0,
-        }));
-        let tab_node_ptr = tab_node as *mut CatalogNode;
-
-        // 2. Build flat 1-level top-level `Body Studio` tab (`TXT_TAB_BS`, `CAT_IDX_BS`) using
+        // 1. Build flat 1-level top-level `Body Studio` tab (`TXT_TAB_BS`, `CAT_IDX_BS`) using
         //    1:1 `VICBBE` ping-pong label hashes (`TXT_BS_ROW_A + i` <-> `TXT_BS_ROW_B + i`) so
         //    Left/Right slider adjustments redraw `[====----] +50%` live on screen at 60 FPS!
         let mut bs_leaves: Vec<CatalogNode> = Vec::with_capacity(MAX_FLAT_TAB_LEAVES);
@@ -4118,26 +4087,55 @@ mod runtime {
         }));
         let bs_tab_ptr = bs_tab_node as *mut CatalogNode;
 
-        // 3. Build flat 1-level top-level `Mandy and Vicki` tab (`TXT_TAB_MV`, `CAT_IDX_MV`).
-        let mv_leaf_ptrs = build_leaf_ptr_array(CAT_IDX_MV);
-        let mv_count = (CAT_LEAF_COUNTS[CAT_IDX_MV].load(Ordering::Acquire) as usize)
-            .min(MAX_LEAVES_PER_CAT) as u16;
-        let mv_tab_node: &'static mut CatalogNode = Box::leak(Box::new(CatalogNode {
-            hash: TXT_TAB_MV,
-            meta: tab_meta,
-            _pad0: [0; 7],
-            kids: mv_leaf_ptrs,
-            num_kids: mv_count,
-            cap_kids: MAX_LEAVES_PER_CAT as u16,
-            _pad1: 0,
-            items: core::ptr::null_mut(),
-            num_items: 0,
-            cap_items: 0,
-            _pad2: 0,
-        }));
-        let mv_tab_ptr = mv_tab_node as *mut CatalogNode;
+        // 2. Build flat 1-level top-level `Mandy and Vicki` tab (`TXT_TAB_MV`, `CAT_IDX_MV`, Lucia only).
+        let (mv_tab_ptr, mv_count) = if catalog == CAT_WARDROBE {
+            let mut mv_leaves: Vec<CatalogNode> = Vec::with_capacity(MAX_FLAT_TAB_LEAVES);
+            for li in 0..MAX_FLAT_TAB_LEAVES {
+                mv_leaves.push(CatalogNode {
+                    hash: leaf_hash(CAT_IDX_MV, li),
+                    meta: leaf_meta,
+                    _pad0: [0; 7],
+                    kids: core::ptr::null_mut(),
+                    num_kids: 0,
+                    cap_kids: 0,
+                    _pad1: 0,
+                    items: pool_ptr,
+                    num_items: pool_len,
+                    cap_items: pool_len,
+                    _pad2: 0,
+                });
+            }
+            let mv_leaves_leaked: &'static mut [CatalogNode] =
+                Box::leak(mv_leaves.into_boxed_slice());
+            let mut mv_leaf_ptrs_vec: Vec<*mut CatalogNode> =
+                Vec::with_capacity(MAX_FLAT_TAB_LEAVES);
+            for (li, node) in mv_leaves_leaked.iter_mut().enumerate() {
+                let p = node as *mut CatalogNode;
+                MV_LEAF_NODE_PTRS[slot][li].store(p as usize, Ordering::Release);
+                mv_leaf_ptrs_vec.push(p);
+            }
+            let mv_leaf_ptrs = Box::leak(mv_leaf_ptrs_vec.into_boxed_slice()).as_mut_ptr();
+            let mv_c = (CAT_LEAF_COUNTS[CAT_IDX_MV].load(Ordering::Acquire) as usize)
+                .min(MAX_FLAT_TAB_LEAVES) as u16;
+            let mv_tab_node: &'static mut CatalogNode = Box::leak(Box::new(CatalogNode {
+                hash: TXT_TAB_MV,
+                meta: tab_meta,
+                _pad0: [0; 7],
+                kids: mv_leaf_ptrs,
+                num_kids: mv_c,
+                cap_kids: MAX_FLAT_TAB_LEAVES as u16,
+                _pad1: 0,
+                items: core::ptr::null_mut(),
+                num_items: 0,
+                cap_items: 0,
+                _pad2: 0,
+            }));
+            (mv_tab_node as *mut CatalogNode as usize, mv_c)
+        } else {
+            (0usize, 0u16)
+        };
 
-        // 4. Build native `Outfits -> Naked` leaf node (`TXT_OUTFIT_NAKED`).
+        // 3. Build native `Outfits -> Naked` leaf node (`TXT_OUTFIT_NAKED`).
         //    CRITICAL (`VICBBE/wardrobe_studio.rs:3334`): ALWAYS keep `leaf_meta` from `NODE_TOPS`
         //    (`[0x9A, 0x4F, 0xBA, 0x89, ...]`), NEVER overwrite it with `find_leaf_meta(outfits_ptr, 0)` —
         //    overwriting with `NODE_OUTFITS` meta hides `Outfits -> Naked` from `SHOP_MENU`!
@@ -4157,15 +4155,15 @@ mod runtime {
         let naked_node_ptr = naked_node as *mut CatalogNode;
 
         WARDROBE_NODE_PTR.store(wardrobe_ptr, Ordering::Release);
-        AM_TAB_NODE_PTR.store(tab_node_ptr as usize, Ordering::Release);
+        AM_TAB_NODE_PTR.store(0, Ordering::Release);
         BS_TAB_NODE_PTR.store(bs_tab_ptr as usize, Ordering::Release);
-        MV_TAB_NODE_PTR.store(mv_tab_ptr as usize, Ordering::Release);
+        MV_TAB_NODE_PTR.store(mv_tab_ptr, Ordering::Release);
         OUTFITS_NODE_PTR.store(outfits_ptr, Ordering::Release);
         NAKED_NODE_PTR.store(naked_node_ptr as usize, Ordering::Release);
         CAT_SLOT_WN[slot].store(wardrobe_ptr, Ordering::Release);
-        CAT_SLOT_AM[slot].store(tab_node_ptr as usize, Ordering::Release);
+        CAT_SLOT_AM[slot].store(0, Ordering::Release);
         CAT_SLOT_BS[slot].store(bs_tab_ptr as usize, Ordering::Release);
-        CAT_SLOT_MV[slot].store(mv_tab_ptr as usize, Ordering::Release);
+        CAT_SLOT_MV[slot].store(mv_tab_ptr, Ordering::Release);
         CAT_SLOT_OUTFITS[slot].store(outfits_ptr, Ordering::Release);
         CAT_SLOT_NAKED[slot].store(naked_node_ptr as usize, Ordering::Release);
         CAT_SLOT_INJECTED[slot].store(true, Ordering::Release);
@@ -4174,17 +4172,18 @@ mod runtime {
         set_tab_visibility(show_tab);
         let bs_i = BS_TAB_IDX.load(Ordering::Relaxed);
         let mv_i = MV_TAB_IDX.load(Ordering::Relaxed);
-        let am_i = AM_TAB_IDX.load(Ordering::Relaxed);
         let nk_i = NAKED_OUTFIT_IDX.load(Ordering::Relaxed);
         let tot = TOTAL_TABS.load(Ordering::Relaxed);
+        let total_leaves = usize::from(bs_count) + usize::from(mv_count) + 1;
+        let total_refs = total_leaves * usize::from(pool_len);
         let sig = (u64::from(catalog) << 32)
             ^ (u64::from(bs_i & 0xFF) << 24)
             ^ (u64::from(mv_i & 0xFF) << 16)
-            ^ (u64::from(am_i & 0xFF) << 8)
+            ^ (u64::from(nk_i & 0xFF) << 8)
             ^ u64::from(tot & 0xFF);
         if LAST_LOGGED_INJECT_SIG.swap(sig, Ordering::AcqRel) != sig {
             viper::log!(
-                "wardrobe_native: injected Wardrobe tabs (catalog=0x{catalog:08X}, BodyStudio_tab={bs_i}, MandyVicki_tab={mv_i}, AppearanceMenu_tab={am_i}, OutfitsNaked_idx={nk_i}, total_tabs={tot}, am_cats={active_cats}, am_entries={total_leaves}, bs_entries={bs_count}, mv_entries={mv_count}, pool={pool_len}, worn_hits={worn_hits}, chained={})",
+                "wardrobe_native: injected Wardrobe tabs (catalog=0x{catalog:08X}, BodyStudio_tab={bs_i}, MandyVicki_tab={mv_i}, OutfitsNaked_idx={nk_i}, total_tabs={tot}, bs_entries={bs_count}, mv_entries={mv_count}, pool={pool_len}, total_refs={total_refs}, worn_hits={worn_hits}, chained={})",
                 CHAINED.load(Ordering::Relaxed),
             );
         }
@@ -5055,5 +5054,30 @@ mod tests {
         BS_TAB_IDX.store(u32::MAX, Ordering::Release);
         MV_TAB_IDX.store(u32::MAX, Ordering::Release);
         reset_session_state();
+    }
+
+    #[test]
+    fn wardrobe_synthetic_budget_stays_far_below_shop_menu_overflow_trap() {
+        // P0 CRASH REGRESSION TEST (`beta.39` `0x80000003` at `+0x690555 <- +0x51a437c`, `rbx=0x2038`):
+        // 1. NEVER inject the redundant 848-entry `Appearance Menu` tab into Safehouse Wardrobe —
+        //    keep ONLY exact 1:1 `VICBBE` (`Body Studio` + `Outfits -> Naked`) & `bbc-mods` (`Mandy and Vicki`).
+        assert!(!INJECT_APPEARANCE_MENU_TAB);
+        // 2. Pool per leaf capped at `<= 64` (matching `bbc-mods/wardrobe.rs:1730`), with balanced
+        //    per-tab fallback sampling (`PER_TAB_BUDGET = 12`) so both Lucia & Jason get owned starter refs.
+        assert!(MAX_POOL <= 64);
+        assert!(PER_TAB_BUDGET >= 8 && PER_TAB_BUDGET <= 16);
+        // 3. Total synthetic leaves per catalog stays strictly under 120 (max `56*2 + 1 = 113`, actual
+        //    Lucia active = `42 + 33 + 1 = 76` leaves, keeping total Wardrobe leaves ~190 << 1024 so
+        //    GTA VI's `0x2038` flat-node buffer can NEVER overflow!).
+        assert!(MAX_SYNTHETIC_LEAVES_PER_CATALOG <= 120);
+        // 4. Total synthetic `ItemRef`s per catalog stays <= 8,000 worst-case (`<= 4,864` active on Lucia —
+        //    10x below `beta.32`'s 46,608 crash and 66x below `beta.39`'s 320,628 overflow!).
+        assert!(MAX_SYNTHETIC_ITEM_REFS_PER_CATALOG <= 8_000);
+        assert!((42 + 33 + 1) * MAX_POOL <= 5_000);
+        // 5. Verify exact visible tab indices for 2 custom tabs on Lucia (`One Pieces` hidden -> `vis_count=7`, `raw_total=8`)
+        //    and 1 custom tab on Jason (`vis_count=6`, `raw_total=7`): ZERO collision with `Jewelry = 4`!
+        assert_eq!(compute_visible_tab_idx(7, 6, 8), 5); // Lucia Body Studio = 5 (Jewelry = 4!)
+        assert_eq!(compute_visible_tab_idx(7, 7, 8), 6); // Lucia Mandy & Vicki = 6
+        assert_eq!(compute_visible_tab_idx(6, 6, 7), 5); // Jason Body Studio = 5 (Jewelry = 4!)
     }
 }

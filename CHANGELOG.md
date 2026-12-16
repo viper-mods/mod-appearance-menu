@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.22-beta.40
+
+- **P0 Load-In Crash Fix (`0x80000003` at `+0x690555 <- +0x51a437c <- +0xaeb5a4 <- +0x3de8753`, `rbx = 0x2038`, `SHOP_MENU` catalog pool overflow) (`wardrobe_native.rs`)**:
+  - **Root cause**: `beta.39` raised `MAX_POOL` to `512` (`pool=347`) while still splicing the legacy 14-category / 848-entry `Appearance Menu` tab into Safehouse Wardrobe (`924` synthetic leaves × `347` `ItemRef`s = `320,628` `ItemRef`s and `1,034+` total leaves > `1,024`, overflowing GTA VI's `SHOP_MENU` allocator on safehouse load-in!).
+  - **Fix**:
+    1. Removed the redundant 848-entry `Appearance Menu` tab from Safehouse Wardrobe (`INJECT_APPEARANCE_MENU_TAB = false`), keeping ONLY the exact 1:1 `VICBBE` + `bbc-mods` native Safehouse Wardrobe additions (**`Body Studio`**, **`Mandy and Vicki`** on Lucia, and **`Outfits -> Naked`** — users already have F8 / Phone OS for Appearance Menu).
+    2. Capped borrowed `ItemRef` pool to `MAX_POOL = 64` (matching `bbc-mods/wardrobe.rs:1730`) with balanced `PER_TAB_BUDGET = 12` sampling across all non-`One Pieces` tabs + automatic live worn-item pool refresh for `Body Studio`, `Mandy and Vicki`, and `Outfits -> Naked` across both Jason (`0x584369CB`) and Lucia (`0xD1F7F979`) catalogs. Total synthetic `ItemRef`s drops from `320,628` to **`<= 4,864`** (**66× smaller**, 10× below GTA VI's overflow ceiling).
+
 ## v0.1.22-beta.39
 
 - **Verbatim Upstream Port of `fxceless/VICBBE v1.3.1` & `fxceless/bbc-mods v0.7.38` (Zero Hand-Rewrites!)**:
