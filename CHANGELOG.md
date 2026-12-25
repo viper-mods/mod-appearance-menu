@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.0-beta.3
+
+- **Restored Safehouse Wardrobe `Body Studio` tab (`am-sfw-v11`, MSVC `vi_body v1.5.5+viper26`)**: Rebuilt `vi_body.dll` from the actual `v1.5.5` (`viper-v0.7.84`) source tree with MSVC (`x86_64-pc-windows-msvc`) instead of the stale `v1.5.0` MinGW checkout, restoring Body Studio in Wardrobe while keeping both the AM skin-tone persistence fix and vanilla genital base-albedo sync fix.
+- **Added `Default (Stock)` option in `Skin / Skin tone`**: Prepends a `Default (Stock)` entry (`Choice::ClearKind(0x2B7F_9BC8)`) at the top of the Skin tone browser so players can cleanly return Lucia or Jason to their stock skin tone (and `vi_body` adopts the stock reset without reverting).
+
 ## v2.1.0-beta.2
 
 - **Updated embedded SFW BBC bundle (`am-sfw-v10`)** (`vi_body v1.5.5+viper26`):
