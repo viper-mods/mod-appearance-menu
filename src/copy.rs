@@ -7,7 +7,6 @@
 
 use alloc::vec::Vec;
 
-use viper_rt::engine::rd;
 use viper_rt::link::game_addr;
 use viper_rt::sys;
 
@@ -44,6 +43,8 @@ pub struct Copy {
     pub id: u64,
     pub original: u64,
     pub parts: [(usize, usize); PARTS],
+    /// Where the model's own slot keeps its file handle (the object -> file table).
+    pub file_at: usize,
 }
 
 impl Copy {
@@ -92,8 +93,32 @@ fn readable(at: usize, len: usize) -> bool {
 }
 
 fn get<T: core::marker::Copy>(at: usize) -> Option<T> {
-    // SAFETY: checked right before.
-    readable(at, core::mem::size_of::<T>()).then(|| unsafe { rd(at) })
+    // Asking the system about an address takes up to milliseconds in a large heap; this doesn't ask.
+    crate::safe_mem::try_read(at)
+}
+
+/// The device lists, to name the archive a file handle `(device << 16) | entry` streams from.
+const DEVLISTS: u32 = 0x098D_4B30;
+fn archive_name(device_number: u32) -> alloc::string::String {
+    use alloc::string::String;
+    let Some(lists) = get::<usize>(game_addr(DEVLISTS)) else { return String::new() };
+    let idx = device_number as i64 - 0x3E8;
+    if !(0..8000).contains(&idx) {
+        return alloc::format!("(list0 dev {device_number:X})");
+    }
+    let Some(l1) = get::<usize>(lists + 0x20) else { return String::new() };
+    let dev: usize = get(l1 + idx as usize * 8).unwrap_or(0);
+    if dev == 0 {
+        return String::new();
+    }
+    let reader: usize = get(dev + 0x38).unwrap_or(0);
+    if reader == 0 || !readable(reader, 96) {
+        return String::new();
+    }
+    // SAFETY: 96 readable bytes; stop at the NUL.
+    let bytes = unsafe { core::slice::from_raw_parts(reader as *const u8, 96) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(0);
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 fn put<T>(at: usize, v: T) {
@@ -220,7 +245,7 @@ impl Store {
 
 /// One model in a new slot under a new id: (new id, the copy's and the original's object pointer
 /// addresses). The registry gets an entry for the new id if the original has one.
-fn copy_one(store: &Store, reg: &Registry, original: u64) -> Result<(u64, usize, usize), &'static str> {
+fn copy_one(store: &Store, reg: &Registry, original: u64) -> Result<(u64, usize, usize, usize), &'static str> {
     let theirs = store.slot_of(original).ok_or("the model isn't in the clothing store")? as usize;
     let files: usize = get(game_addr(FILES)).ok_or("no file table")?;
     let file_bits: usize = get(game_addr(FILE_BITS)).ok_or("no file table")?;
@@ -265,8 +290,54 @@ fn copy_one(store: &Store, reg: &Registry, original: u64) -> Result<(u64, usize,
         put(ctrl, (id & 0x7F) as u8);
         put(reg.head + 4, get::<u32>(reg.head + 4).unwrap_or(0) + 1);
     }
-    viper::log!("copy: model {original:016X} -> {id:016X} in slot {s:X} (file {file:08X}, alias {a:X})");
-    Ok((id, store.objects + s * 8, store.objects + theirs * 8))
+    viper::log!("copy: model {original:016X} -> {id:016X} in slot {s:X} (file {file:08X}, dev {:X} ent {}, archive {}, alias {a:X})", file >> 16, file & 0xFFFF, archive_name(file >> 16));
+    Ok((id, store.objects + s * 8, store.objects + theirs * 8, files + g * 4))
+}
+
+/// The game's "read the registry files that wait": it runs only in the game's loading phases, so
+/// files of a pack loaded later stay in the queue. Does nothing when none wait.
+const READ_WAITING: u32 = 0x058E_E0C0;
+const FILES_WAIT: u32 = 0x0875_B588;
+/// "Finish the files in the queue" and the list that keeps the memory of the finished ones: the pair
+/// the game's own loading phase uses. A registry file is used where it was read, so with no list to
+/// keep it the game stops on its own check (seen 2026-12-23 when only `READ_WAITING` was called).
+const FINISH_QUEUE: u32 = 0x01D7_26D0;
+const KEEPERS: u32 = 0x078A_9780;
+
+/// Has the game read the registry files our pack put in its queue. On the game's thread only.
+pub fn read_waiting() {
+    if get::<u8>(game_addr(FILES_WAIT)) != Some(1) || get::<[u8; 2]>(game_addr(READ_WAITING)) != Some([0x80, 0x3D]) {
+        return;
+    }
+    if get::<[u8; 4]>(game_addr(FINISH_QUEUE)) != Some([0x41, 0x57, 0x41, 0x56]) {
+        return;
+    }
+    // Rows in the registry's five tables.
+    let rows = || {
+        let head: usize = get(game_addr(REGISTRY)).unwrap_or(0);
+        [0usize, 1, 2, 3, 4].map(|i| get::<u32>(head + i * 16 + 4).unwrap_or(0))
+    };
+    let before = rows();
+    // SAFETY: the game's own functions, in the order its loading phase runs them; the list is the
+    // game's. A file it can't read is dropped. The second finds an empty queue and clears the flag.
+    unsafe {
+        let finish: extern "system" fn(usize) = core::mem::transmute(game_addr(FINISH_QUEUE));
+        finish(game_addr(KEEPERS));
+        let f: extern "system" fn() = core::mem::transmute(game_addr(READ_WAITING));
+        f();
+    }
+    viper::log!("registry: the game read the waiting files, rows {before:?} -> {:?}", rows());
+}
+
+/// Whether the game's model registry has a row for `id`.
+pub fn in_registry(id: u64) -> bool {
+    Registry::new().is_some_and(|r| r.place(id, false).is_some())
+}
+
+/// The loaded object of model `id`: `None` if the clothing store doesn't know it, 0 if not loaded.
+pub fn object_of(id: u64) -> Option<usize> {
+    let store = Store::new()?;
+    get(store.objects + store.slot_of(id)? as usize * 8)
 }
 
 /// Makes a copy of the model `original`, and of its related models.
@@ -275,7 +346,7 @@ pub fn make(original: u64) -> Result<Copy, &'static str> {
     let reg = Registry::new().ok_or("the model registry isn't where it was")?;
     let (_, value) = reg.place(original, false).ok_or("the model isn't in the registry")?;
     let v: [u8; SLOT] = get(value).ok_or("the registry moved")?;
-    let (id, mine, theirs) = copy_one(&store, &reg, original)?;
+    let (id, mine, theirs, file_at) = copy_one(&store, &reg, original)?;
     let mut parts = [(0, 0); PARTS];
     parts[0] = (mine, theirs);
     // The related models (16 and 24 bytes into the entry) get copies too, and the new entry names them.
@@ -286,14 +357,14 @@ pub fn make(original: u64) -> Result<Copy, &'static str> {
             continue;
         }
         match copy_one(&store, &reg, related) {
-            Ok((rid, m, t)) => {
+            Ok((rid, m, t, _)) => {
                 put(place + off, rid);
                 parts[k + 1] = (m, t);
             }
             Err(e) => viper::log!("copy: related model {related:016X}: {e}"),
         }
     }
-    Ok(Copy { id, original, parts })
+    Ok(Copy { id, original, parts, file_at })
 }
 
 /// The clothing catalogue: a hash table of pieces (`{u32 hash, u32 record, u32 1}` keys in groups
@@ -370,47 +441,6 @@ impl Catalog {
         }
         None
     }
-}
-
-/// Makes `hash` a piece of its own: the base's record with one variant, `variant`, whose model is
-/// `model`. Wearing it is like wearing any piece; the base stays as it was.
-pub fn add_piece(base: u32, variant: u32, hash: u32, model: u64) -> Result<(), &'static str> {
-    let cat = Catalog::new().ok_or("the catalogue isn't where it was")?;
-    let style = cat.style(base, variant).ok_or("the base has no model in this style")?;
-    let mut v: [u8; VARIANT] = get(style).ok_or("the base's style can't be read")?;
-    v[VARIANT_MODEL..VARIANT_MODEL + 8].copy_from_slice(&model.to_le_bytes());
-    if let Some((_, rec)) = cat.find(hash, false) {
-        // Made before: only the model may change.
-        let list: usize = get(rec + VARIANTS).ok_or("a broken piece")?;
-        put(list + VARIANT_MODEL, model);
-        return Ok(());
-    }
-    let (_, base_rec) = cat.find(base, false).ok_or("the base isn't in the catalogue")?;
-    let mut r: [u8; PIECE] = get(base_rec).ok_or("the base can't be read")?;
-    let count = get::<u32>(cat.at + COUNT).ok_or("no count")? as usize;
-    if count >= get::<u32>(cat.at + CAPACITY).ok_or("no capacity")? as usize {
-        return Err("the catalogue is full");
-    }
-    let (ctrl, key) = cat.find(hash, true).ok_or("the catalogue table is full")?;
-    // The variant lives as long as the game; the record points at it.
-    let list = alloc::boxed::Box::leak(alloc::boxed::Box::new(v)).as_ptr() as usize;
-    r[0..4].copy_from_slice(&hash.to_le_bytes());
-    if r[PARENT..PARENT + 4] == [0; 4] {
-        r[PARENT..PARENT + 4].copy_from_slice(&base.to_le_bytes());
-    }
-    r[VARIANT_CAP..VARIANT_CAP + 4].copy_from_slice(&1u32.to_le_bytes());
-    r[VARIANT_COUNT..VARIANT_COUNT + 4].copy_from_slice(&1u32.to_le_bytes());
-    r[VARIANTS..VARIANTS + 8].copy_from_slice(&list.to_le_bytes());
-    put(cat.records + count * PIECE, r);
-    put(cat.at + COUNT, count as u32 + 1);
-    put(key, hash);
-    put(key + 4, count as u32);
-    put(key + 8, 1u32);
-    let keys = cat.at + KEYS_COUNT;
-    put(keys, get::<u32>(keys).unwrap_or(0) + 1);
-    put(ctrl, (hash & 0x7F) as u8);
-    viper::log!("copy: piece {hash:08X} made from {base:08X} (record {count}), model {model:016X}");
-    Ok(())
 }
 
 /// A piece hash for a custom model, the same in every game, that no piece of the game has.
