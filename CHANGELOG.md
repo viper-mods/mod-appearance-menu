@@ -1,22 +1,14 @@
 # Changelog
 
-## v2.1.0-beta.3
-
-- **Restored Safehouse Wardrobe `Body Studio` tab (`am-sfw-v11`, MSVC `vi_body v1.5.5+viper26`)**: Rebuilt `vi_body.dll` from the actual `v1.5.5` (`viper-v0.7.84`) source tree with MSVC (`x86_64-pc-windows-msvc`) instead of the stale `v1.5.0` MinGW checkout, restoring Body Studio in Wardrobe while keeping both the AM skin-tone persistence fix and vanilla genital base-albedo sync fix.
-- **Added `Default (Stock)` option in `Skin / Skin tone`**: Prepends a `Default (Stock)` entry (`Choice::ClearKind(0x2B7F_9BC8)`) at the top of the Skin tone browser so players can cleanly return Lucia or Jason to their stock skin tone (and `vi_body` adopts the stock reset without reverting).
-
-## v2.1.0-beta.2
-
-- **Updated embedded SFW BBC bundle (`am-sfw-v10`)** (`vi_body v1.5.5+viper26`):
-  - **Fixed Appearance Menu skin-tone revert**: `vi_body::hair_makeup::adopt_external_appearance` now adopts `SLOT_SKINTONE` (`0x2B7F_9BC8`) changes made in Appearance Menu (updating `LIVE_SKIN_TONE_OVERRIDE`, `char_mix` manual skin override, and `body_details::USER_SKIN_TONE`), so switching skin tones in AM never reverts ~1s after closing the menu.
-  - **Fixed vanilla genital mesh skin-tone/albedo mismatch**: `vi_body::body_details::hook_resolve_piece_assets` now handles `0x2A7A_13A4` for female peds as well as male peds and syncs `piece_desc + 0x18` on both `0xC8BC_4E01` and `0x2A7A_13A4` to the active character's live `bodylowers` (female) / stock male genital (male) base albedo even on default `HeadEthnicity` / `BodySkinShade`.
-
 ## v2.1.0
 
 - **New: Clothes > Save to the wardrobe.** Clothes put on with the menu, pieces from packs too, can be saved to the character: they then hang in the game's own wardrobe at home. When the menu closes, it says how many new clothes aren't saved. A piece whose pack is removed disappears from the wardrobe and comes back with the pack; packs can be merged without losing anything. What is saved is noted in `wardrobe.txt`. How the game's item lists work was learned from VISE (MIT, `licenses/VISE-LICENSE`).
-- **New: the menu speaks the game's 13 languages.** It follows the language of the game; `language` in the settings chooses another.
+- **New: the menu speaks the game's 13 languages.** It follows the language of the game; `language` in the settings chooses another. Translations are deflate-packed in the DLL so it stays under the 8 MB cap with the SFW bundle embedded.
 - **Changed: custom models come from packs.** The mod *Custom packs loader* loads them, and the page *Custom models* lists what is in them. Without that mod the page says what to install, and the rest of the menu works as before.
-- **Changed: the translations are packed in the DLL**, so that it stays under the store's 8 MB with the SFW bundle inside.
+- **New: `Default (Stock)` option in `Skin / Skin tone`**: Prepends a `Default (Stock)` entry (`Choice::ClearKind(0x2B7F_9BC8)`) at the top of the Skin tone browser so players can cleanly return Lucia or Jason to their natural stock skin tone.
+- **Updated embedded SFW BBC bundle (`am-sfw-v11`, MSVC `vi_body v1.5.5+viper26`)**:
+  - **Fixed Appearance Menu skin-tone revert**: `vi_body::hair_makeup::adopt_external_appearance` adopts `SLOT_SKINTONE` (`0x2B7F_9BC8`) changes (and stock resets) made in Appearance Menu so skin-tone edits never revert after closing AM.
+  - **Fixed vanilla genital mesh skin-tone/albedo mismatch**: `vi_body::body_details::hook_resolve_piece_assets` handles both `0xC8BC_4E01` and `0x2A7A_13A4` for female & male peds and syncs `piece_desc + 0x18` to the active character's live `bodylowers` / stock male genital base albedo even on default Body Studio shade.
 
 ## v2.0.2
 
