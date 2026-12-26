@@ -998,12 +998,17 @@ fn matches(haystack: &str, query: &str) -> bool {
     q.split_whitespace().all(|w| haystack.contains(w))
 }
 
+/// Native `SLOT_SKINTONE` (`0x2B7F_9BC8`) kind hash: clearing it returns Lucia/Jason to their stock skin tone.
+const KIND_SKINTONE: u32 = 0x2B7F_9BC8;
+
 /// Something that can be put on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
     /// Piece index, style index.
     Piece(usize, usize),
     Set(usize),
+    /// Remove all worn pieces of this kind hash (e.g. `KIND_SKINTONE` = return to stock skin tone).
+    ClearKind(u32),
 }
 
 /// A try-on: undone unless the player keeps it.
@@ -3308,7 +3313,11 @@ impl Wardrobe {
                 self.kind = Some(place.clone());
                 let rows = self.list_rows(g, "");
                 if self.use_shop_screen() && self.preview_on && !self.shown.is_empty() {
-                    let list: Vec<Choice> = self.shown.iter().map(|&i| Choice::Piece(i, 0)).collect();
+                    let mut list: Vec<Choice> = Vec::with_capacity(self.shown.len() + 1);
+                    if place == "Skin / Skin tone" {
+                        list.push(Choice::ClearKind(KIND_SKINTONE));
+                    }
+                    list.extend(self.shown.iter().map(|&i| Choice::Piece(i, 0)));
                     if let Err(e) = self.open_shop(g, menu, list, None, &place, Vec::new()) {
                         say(g, &format!("Can't do this: {e}"));
                     }
@@ -4003,7 +4012,7 @@ impl Wardrobe {
         let n = p.list.len();
         let hash = |c: Choice| match c {
             Choice::Piece(i, v) => Some(Item { hash: self.pieces[i].hash, variant: self.pieces[i].variants[v] }),
-            Choice::Set(_) => None,
+            Choice::Set(_) | Choice::ClearKind(_) => None,
         };
         let near: Vec<Item> =
             (1..=10).chain((n.saturating_sub(4))..n).filter_map(|s| hash(p.list[(p.pos + s) % n])).collect();
@@ -4464,6 +4473,7 @@ impl Wardrobe {
         match c {
             Choice::Piece(i, _) => &self.pieces[i].label,
             Choice::Set(i) => &self.sets[i].label,
+            Choice::ClearKind(_) => "Default (Stock)",
         }
     }
 
@@ -4488,6 +4498,17 @@ impl Wardrobe {
                 let items: Vec<Item> = self.sets[i].items.iter().map(|&(hash, variant)| Item { hash, variant }).collect();
                 self.redress(base, &items)
             }
+            Choice::ClearKind(kh) => base
+                .iter()
+                .copied()
+                .filter(|it| {
+                    self.by_hash
+                        .get(&it.hash)
+                        .map(|&k| self.pieces[k].kind_hash)
+                        .or_else(|| catalog::kind_of_piece_fast(it.hash))
+                        != Some(kh)
+                })
+                .collect(),
         }
     }
 
@@ -4701,7 +4722,20 @@ impl Wardrobe {
                 }
             }
         }
-        let worn = |c: &Choice| matches!(c, Choice::Piece(i, _) if base.iter().any(|w| w.hash == self.pieces[*i].hash));
+        let has_kind = |kh: u32| {
+            base.iter().any(|w| {
+                self.by_hash
+                    .get(&w.hash)
+                    .map(|&k| self.pieces[k].kind_hash)
+                    .or_else(|| catalog::kind_of_piece_fast(w.hash))
+                    == Some(kh)
+            })
+        };
+        let worn = |c: &Choice| match c {
+            Choice::Piece(i, _) => base.iter().any(|w| w.hash == self.pieces[*i].hash),
+            Choice::ClearKind(kh) => !has_kind(*kh),
+            Choice::Set(_) => false,
+        };
         let pos = pos.unwrap_or_else(|| list.iter().position(worn).unwrap_or(0));
         let place = match (place, list[pos]) {
             ("", Choice::Piece(i, _)) => self.pieces[i].kind.to_string(),
@@ -4769,6 +4803,16 @@ impl Wardrobe {
                     (d, p.base.iter().any(|w| w.hash == piece.hash), is_fav)
                 }
                 Choice::Set(k) => (format!("{} pieces", self.sets[k].items.len()), false, false),
+                Choice::ClearKind(kh) => {
+                    let is_stock = !p.base.iter().any(|w| {
+                        self.by_hash
+                            .get(&w.hash)
+                            .map(|&k| self.pieces[k].kind_hash)
+                            .or_else(|| catalog::kind_of_piece_fast(w.hash))
+                            == Some(kh)
+                    });
+                    (String::from("Stock"), is_stock, false)
+                }
             };
             let base_name = shop.names.get(i).map_or(self.label(c), |n| n.as_str());
             let name = if fav { format!("* {}", clean(base_name)) } else { clean(base_name) };
@@ -4793,6 +4837,9 @@ impl Wardrobe {
                     about = format!("{}{fav_tag}\n{desc}", self.code(piece.hash, &piece.raw));
                 }
                 Choice::Set(k) => about = self.code(self.sets[k].hash, &self.sets[k].raw),
+                Choice::ClearKind(_) => {
+                    about = String::from("Return to the character's default stock skin tone (Lucia / Jason).");
+                }
             }
         }
         let view = screen::View {
@@ -4846,6 +4893,7 @@ impl Wardrobe {
                     .filter(|&i| match p.list[i] {
                         Choice::Piece(k, _) => matches(&self.pieces[k].haystack, &text),
                         Choice::Set(k) => matches(&self.sets[k].haystack, &text),
+                        Choice::ClearKind(_) => matches("default stock skin tone reset", &text),
                     })
                     .collect();
                 // Stays on the same piece if it is still there.
@@ -6038,6 +6086,24 @@ impl Wardrobe {
                     .collect();
                 for (it, body_kind) in body_additions {
                     self.profiles.leads[slot].staged.stage_add(it, body_kind, &[]);
+                }
+            }
+            Choice::ClearKind(kh) => {
+                let existing: Vec<Item> = self.profiles.leads[slot]
+                    .staged
+                    .full_items
+                    .as_ref()
+                    .unwrap_or(&self.profiles.leads[slot].staged.added)
+                    .clone();
+                for it in existing {
+                    let match_kh = self.by_hash
+                        .get(&it.hash)
+                        .map(|&k| self.pieces[k].kind_hash)
+                        .or_else(|| catalog::kind_of_piece_fast(it.hash))
+                        == Some(kh);
+                    if match_kh {
+                        self.profiles.leads[slot].staged.stage_remove(it.hash);
+                    }
                 }
             }
         }
