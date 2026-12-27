@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.1.1-beta.3
+
+- **Fixed Jason's gray genitals (`am-sfw-v12`, MSVC `vi_body v1.5.5+viper27`)**: Fixed a regression in `vi_body::body_details::hook_resolve_piece_assets` (`genitals_live_sync`) where first-seen `STOCK_MALE_GENITALS_ALBEDO` latched the flat-gray hidden-variant placeholder albedo (`0x1E29_578A_23D8_39F3`) while Jason was clothed and later overwrote his real skin albedo (`0xBCE4_D91D_A236_89C7`) with gray when undressed. Now skips `0x6E40_CCF6` / `0x1E29_578A_23D8_39F3` and syncs male genitals on default shade to Jason's verified stock `BodySkinShade::Light` albedo (`0xBCE4_D91D_A236_89C7`).
+
 ## v2.1.1-beta.2
 
 - **Fixed `fallback_guard` stripping players naked after external scenes**: Bound `bbc_mods_is_scene_active()` dynamically in `bbc_host.rs` and added external-scene pause + 5.0 s post-scene grace window in `FallbackWatchdog` / `fallback_watchdog_tick` so mid-scene undressing never overwrites `last_valid`, post-scene re-dressing completes untouched, and `last_valid` cleanly re-baselines once the grace window expires.
