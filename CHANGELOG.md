@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.1.1-beta.1
+
+- **Gated `keep_lower_details` and `no_tights_cull` (`src/details.rs`) strictly to female bodies & garments**: Classifies garment/detail sex via catalog `PROPS` (`FEMALE`/`MALE`), known male/female detail bases (`0xDC18_0DCE` female vs `0x6D06_9BF3` male), and drawable model names (`_fr1`/`_fb1` vs `_mr1`/`_mb1`), skipping all male garments and male detail bases so Jason's pants, shorts, tights, underwear, and socks keep their native hide masks with zero clipping.
+
 ## v2.1.0
 
 - **New: Clothes > Save to the wardrobe.** Clothes put on with the menu, pieces from packs too, can be saved to the character: they then hang in the game's own wardrobe at home. When the menu closes, it says how many new clothes aren't saved. A piece whose pack is removed disappears from the wardrobe and comes back with the pack; packs can be merged without losing anything. What is saved is noted in `wardrobe.txt`. How the game's item lists work was learned from VISE (MIT, `licenses/VISE-LICENSE`).

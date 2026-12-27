@@ -33,8 +33,8 @@ use viper::appearance::Item;
 
 #[cfg(not(test))]
 use crate::catalog::{
-    self, PiecesTable, HIDES, HIDE_COUNT, HIDE_SIZE, PARENT, PIECE_KIND, PIECE_SIZE, VARIANTS,
-    VARIANT_COUNT, VARIANT_MODEL, VARIANT_SIZE,
+    self, PiecesTable, HIDES, HIDE_COUNT, HIDE_SIZE, PARENT, PIECE_KIND, PIECE_SIZE, PROPS,
+    PROP_COUNT, VARIANTS, VARIANT_COUNT, VARIANT_MODEL, VARIANT_SIZE,
 };
 #[cfg(not(test))]
 use viper_rt::engine::rd;
@@ -56,16 +56,68 @@ pub const SUPPRESSED_DETAIL_STYLE: u32 = 0x6E40_CCF7;
 /// base records.
 pub const BLANK_MODEL: u64 = 0x1A49_A1C5_BB7D_A0A2;
 
+/// Known female lower-body detail base (`LUCIA_BODYLOWERS` / `bodygenitals2` parent).
+pub const FEMALE_GENITALS_BASE: u32 = 0xDC18_0DCE;
+/// Known male lower-body detail base (`JASON_BODYLOWERS` / `bodygenitals` parent) — NEVER patched
+/// so male garments (e.g. Jason's pants/shorts/tights) keep hiding male lower details cleanly.
+pub const MALE_GENITALS_BASE: u32 = 0x6D06_9BF3;
+
 /// Known core body-detail base piece hashes that carry the `0x6E40_CCF6` blank-mesh variant.
-/// Patched immediately via O(1) lookups before any catalog sweep.
-pub const CORE_DETAIL_BASES: [u32; 6] = [
-    0xDC18_0DCE, // bodygenitals2 parent (female lower-body detail)
-    0x6D06_9BF3, // bodygenitals parent
-    0x04B7_A85F, // genitalhair base 1
-    0x0C3E_F4A5, // genitalhair base 2
-    0x99FF_E38D, // bodyhair base 1
-    0xFB4E_B459, // bodyhair base 2
+/// Only female bases (`0xDC18_0DCE` and female-tagged hair bases) are patched; male bases
+/// (including `0x6D06_9BF3`) are skipped so male pants/tights never clip.
+pub const CORE_DETAIL_BASES: [u32; 5] = [
+    FEMALE_GENITALS_BASE, // bodygenitals2 parent (female lower-body detail)
+    0x04B7_A85F,          // genitalhair base 1 (filtered by sex)
+    0x0C3E_F4A5,          // genitalhair base 2 (filtered by sex)
+    0x99FF_E38D,          // bodyhair base 1 (filtered by sex)
+    0xFB4E_B459,          // bodyhair base 2 (filtered by sex)
 ];
+
+/// Garment / body-detail sex classification used to gate `keep_lower_details` and
+/// `no_tights_cull` strictly to female bodies & garments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PieceSex {
+    Female,
+    Male,
+    Unknown,
+}
+
+/// Classifies a model/drawable name as female, male, or unknown using GTA VI rig tokens
+/// (`_fr1_`, `_fb1_`, `_mr1_`, `_mb1_`, `_mk1_`, `_mi1_`, `female`, `male`) and ped prefixes
+/// (`f_`, `cs_f_`, `p_f_`, `mp_f_`, `u_f_`, `ig_f_`, `a_f_` vs male counterparts).
+pub fn sex_from_model_name(name: &str) -> PieceSex {
+    let low = name.to_ascii_lowercase();
+    let is_f = low.starts_with("f_")
+        || low.starts_with("cs_f_")
+        || low.starts_with("p_f_")
+        || low.starts_with("mp_f_")
+        || low.starts_with("u_f_")
+        || low.starts_with("ig_f_")
+        || low.starts_with("a_f_")
+        || low.split('_').any(|t| matches!(t, "fr1" | "fb1" | "female"));
+    let is_m = low.starts_with("m_")
+        || low.starts_with("cs_m_")
+        || low.starts_with("p_m_")
+        || low.starts_with("mp_m_")
+        || low.starts_with("u_m_")
+        || low.starts_with("ig_m_")
+        || low.starts_with("a_m_")
+        || low.split('_').any(|t| matches!(t, "mr1" | "mb1" | "mk1" | "mi1" | "male"));
+    match (is_f, is_m) {
+        (true, false) => PieceSex::Female,
+        (false, true) => PieceSex::Male,
+        _ => PieceSex::Unknown,
+    }
+}
+
+/// Returns `true` iff `0x6E40_CCF6` blank-mesh detail suppression is allowed on this piece
+/// (strictly female body-detail bases only; male bases like `0x6D06_9BF3` are always skipped).
+pub fn allow_detail_style_patch(piece_hash: u32, sex: PieceSex) -> bool {
+    if piece_hash == MALE_GENITALS_BASE || sex == PieceSex::Male {
+        return false;
+    }
+    piece_hash == FEMALE_GENITALS_BASE || sex == PieceSex::Female
+}
 
 /// `layer_2`: `bodylowers`, `bodygenitals`, `bodygenitals2`, `genitalhair`, `leghair`.
 pub const LAYER_LOWER: u32 = 0xE062_2B84;
@@ -165,17 +217,33 @@ pub fn is_tights_or_socks_fast<F: FnOnce(u64) -> Option<&'static str>>(
     false
 }
 
-/// Pure transformation for one 32-byte `HIDES` mask on `(layer, kind_hash, model_name)`.
+/// Pure transformation for one 32-byte `HIDES` mask on `(layer, kind_hash, sex, model_name)`.
+/// Strictly female-only: returns `None` for male garments (and unknown-sex garments without a
+/// female indicator such as `KIND_LINGERIE`, `FEMALE_PELVIS_BIT`, or a female model name).
 /// Returns `Some(patched)` only when at least one bit changes; `None` if untouched.
 #[cfg(test)]
 pub fn compute_patched_mask(
     orig: [u8; 32],
     layer: u32,
     kind_hash: u32,
+    sex: PieceSex,
     model_name: Option<&str>,
     keep_lower_details: bool,
     no_tights_cull: bool,
 ) -> Option<[u8; 32]> {
+    let eff_sex = match sex {
+        PieceSex::Unknown => model_name.map(sex_from_model_name).unwrap_or(PieceSex::Unknown),
+        other => other,
+    };
+    if eff_sex == PieceSex::Male {
+        return None;
+    }
+    let has_female_pelvis =
+        layer == LAYER_LOWER && (orig[FEMALE_PELVIS_BIT / 8] & (1u8 << (FEMALE_PELVIS_BIT % 8))) != 0;
+    let is_female = eff_sex == PieceSex::Female || kind_hash == KIND_LINGERIE || has_female_pelvis;
+    if !is_female {
+        return None;
+    }
     let mut next = orig;
     if no_tights_cull && is_tights_or_socks_kind(kind_hash, model_name) {
         if layer == LAYER_LOWER || (layer == LAYER_NAILS && kind_hash == KIND_SOCKS) {
@@ -187,20 +255,58 @@ pub fn compute_patched_mask(
     (next != orig).then_some(next)
 }
 
-/// Lazy version of [`compute_patched_mask`] that only resolves `model_name` when
-/// `no_tights_cull && layer == LAYER_LOWER && kind_hash == KIND_PANTS`.
+/// Lazy version of [`compute_patched_mask`] that only resolves `model_name` when needed
+/// (`no_tights_cull && layer == LAYER_LOWER && kind_hash == KIND_PANTS`, or `sex == Unknown` when
+/// no female indicator is present yet). Strictly female-only: male garments always return `None`.
 pub fn compute_patched_mask_lazy<F: FnOnce(u64) -> Option<&'static str>>(
     orig: [u8; 32],
     layer: u32,
     kind_hash: u32,
+    sex: PieceSex,
     model_id: u64,
     keep_lower_details: bool,
     no_tights_cull: bool,
     lookup_name: F,
 ) -> Option<[u8; 32]> {
+    if sex == PieceSex::Male {
+        return None;
+    }
+    let has_female_pelvis =
+        layer == LAYER_LOWER && (orig[FEMALE_PELVIS_BIT / 8] & (1u8 << (FEMALE_PELVIS_BIT % 8))) != 0;
+    let mut lookup = Some(lookup_name);
+    let mut resolved_name: Option<Option<&'static str>> = None;
+    let mut get_name = |id: u64| -> Option<&'static str> {
+        *resolved_name.get_or_insert_with(|| lookup.take().and_then(|f| f(id)))
+    };
+
+    let is_female = match sex {
+        PieceSex::Female => true,
+        PieceSex::Male => false,
+        PieceSex::Unknown => {
+            if kind_hash == KIND_LINGERIE || has_female_pelvis {
+                true
+            } else if model_id != 0 {
+                if KNOWN_LEGGINGS_MODELS.contains(&model_id) {
+                    true
+                } else {
+                    match get_name(model_id).map(sex_from_model_name) {
+                        Some(PieceSex::Female) => true,
+                        _ => false,
+                    }
+                }
+            } else {
+                false
+            }
+        }
+    };
+    if !is_female {
+        return None;
+    }
+
     let mut next = orig;
     let clear_all = no_tights_cull
-        && ((layer == LAYER_LOWER && is_tights_or_socks_fast(kind_hash, model_id, lookup_name))
+        && ((layer == LAYER_LOWER
+            && is_tights_or_socks_fast(kind_hash, model_id, |id| get_name(id)))
             || (layer == LAYER_NAILS && kind_hash == KIND_SOCKS));
     if clear_all {
         next = [0u8; 32];
@@ -475,6 +581,86 @@ fn resolve_kind(tbl: &PiecesTable, mem: &mut RegionCache, mut rec: usize) -> u32
     0
 }
 
+#[cfg(not(test))]
+fn resolve_sex(
+    tbl: &PiecesTable,
+    mem: &mut RegionCache,
+    rec: usize,
+    list: usize,
+    n: usize,
+) -> PieceSex {
+    let piece_hash = mem.get::<u32>(rec).unwrap_or(0);
+    if piece_hash == MALE_GENITALS_BASE {
+        return PieceSex::Male;
+    }
+    if piece_hash == FEMALE_GENITALS_BASE {
+        return PieceSex::Female;
+    }
+
+    // 1. Check catalog `PROPS` across the piece + parent chain for `words::FEMALE` / `words::MALE`.
+    let mut has_female = false;
+    let mut has_male = false;
+    let mut at = rec;
+    for _ in 0..8 {
+        let props = mem.get::<usize>(at + PROPS).unwrap_or(0);
+        let np = mem.get::<u16>(at + PROP_COUNT).unwrap_or(0) as usize;
+        if props != 0 && np <= 64 {
+            for i in 0..np {
+                let q = props + i * 24;
+                let Some(key) = mem.get::<u32>(q) else { break };
+                if !crate::words::PROPS.contains(&key) {
+                    continue;
+                }
+                let vc = mem.get::<u32>(q + 12).unwrap_or(0).min(12) as usize;
+                let vals = mem.get::<usize>(q + 16).unwrap_or(0);
+                if vals == 0 {
+                    continue;
+                }
+                for j in 0..vc {
+                    let Some(v) = mem.get::<u32>(vals + 4 * j) else { break };
+                    if v == crate::words::FEMALE {
+                        has_female = true;
+                    } else if v == crate::words::MALE {
+                        has_male = true;
+                    }
+                }
+            }
+        }
+        if has_female || has_male {
+            break;
+        }
+        let parent = mem.get::<u32>(at + PARENT).unwrap_or(0);
+        if parent == 0 {
+            break;
+        }
+        let Some(next) = lookup_piece(tbl, mem, parent) else { break };
+        at = next;
+    }
+    match (has_female, has_male) {
+        (true, false) => return PieceSex::Female,
+        (false, true) => return PieceSex::Male,
+        _ => {}
+    }
+
+    // 2. Fallback: inspect non-blank variant drawable names in `models.bin`.
+    for k in 0..n.min(16) {
+        let v = list + k * VARIANT_SIZE;
+        // SAFETY: `[list, list + n * VARIANT_SIZE)` was verified readable by `patch_record`.
+        let model_id: u64 = unsafe { rd(v + VARIANT_MODEL) };
+        if model_id == 0 || model_id == BLANK_MODEL {
+            continue;
+        }
+        if let Some(name) = crate::mesh::name_of(model_id) {
+            let s = sex_from_model_name(name);
+            if s != PieceSex::Unknown {
+                return s;
+            }
+        }
+    }
+
+    PieceSex::Unknown
+}
+
 #[derive(Clone, Copy)]
 struct MaskPatch {
     old: [u8; 32],
@@ -616,6 +802,8 @@ impl State {
         let mut added_styles = 0usize;
         let mut added_masks = 0usize;
         let mut cached_kind: Option<u32> = None;
+        let mut cached_sex: Option<PieceSex> = None;
+        let piece_hash = mem.get::<u32>(rec).unwrap_or(0);
 
         for k in 0..n {
             let v = list + k * VARIANT_SIZE;
@@ -631,11 +819,14 @@ impl State {
 
             if check_style && !self.style_patches.contains(&v) {
                 let model_id: u64 = unsafe { rd(v + VARIANT_MODEL) };
-                if model_id == BLANK_MODEL && mem.ok_write(v, 4) {
-                    // SAFETY: page verified writable and variant matches blank-mesh detail swap.
-                    unsafe { core::ptr::write_unaligned(v as *mut u32, SUPPRESSED_DETAIL_STYLE) };
-                    self.style_patches.insert(v);
-                    added_styles += 1;
+                if model_id == BLANK_MODEL {
+                    let sex = *cached_sex.get_or_insert_with(|| resolve_sex(tbl, mem, rec, list, n));
+                    if allow_detail_style_patch(piece_hash, sex) && mem.ok_write(v, 4) {
+                        // SAFETY: page verified writable and variant matches female blank-mesh detail swap.
+                        unsafe { core::ptr::write_unaligned(v as *mut u32, SUPPRESSED_DETAIL_STYLE) };
+                        self.style_patches.insert(v);
+                        added_styles += 1;
+                    }
                 }
             }
 
@@ -669,6 +860,10 @@ impl State {
             } else if !is_lower_garment_kind(kind_hash) {
                 continue;
             }
+            let sex = *cached_sex.get_or_insert_with(|| resolve_sex(tbl, mem, rec, list, n));
+            if sex == PieceSex::Male {
+                continue;
+            }
             let model_id: u64 = unsafe { rd(v + VARIANT_MODEL) };
 
             for i in 0..count {
@@ -687,6 +882,7 @@ impl State {
                                 cur,
                                 layer,
                                 kind_hash,
+                                sex,
                                 model_id,
                                 want_keep,
                                 want_cull,
@@ -707,6 +903,7 @@ impl State {
                     orig,
                     layer,
                     kind_hash,
+                    sex,
                     model_id,
                     want_keep,
                     want_cull,
@@ -948,31 +1145,45 @@ mod tests {
     #[test]
     fn keep_lower_details_clears_only_female_pelvis_bit_251() {
         let orig = mask_with_bits(&[1, 2, 15, 60, 210, 251]);
-        let patched = compute_patched_mask(orig, LAYER_LOWER, KIND_BASEBOTTOMS, None, true, false)
-            .expect("bit 251 should be cleared");
+        let patched =
+            compute_patched_mask(orig, LAYER_LOWER, KIND_BASEBOTTOMS, PieceSex::Female, None, true, false)
+                .expect("bit 251 should be cleared on female garment");
         assert_eq!(patched, mask_with_bits(&[1, 2, 15, 60, 210]));
         let male = mask_with_bits(&[1, 2, 15, 60, 210]);
-        assert_eq!(compute_patched_mask(male, LAYER_LOWER, KIND_BASEBOTTOMS, None, true, false), None);
-        assert_eq!(compute_patched_mask(orig, 0xB4D9_D470, KIND_BASEBOTTOMS, None, true, false), None);
+        assert_eq!(
+            compute_patched_mask(male, LAYER_LOWER, KIND_BASEBOTTOMS, PieceSex::Male, None, true, false),
+            None
+        );
+        // Even if bit 251 were somehow set on a male garment, PieceSex::Male MUST skip it.
+        assert_eq!(
+            compute_patched_mask(orig, LAYER_LOWER, KIND_BASEBOTTOMS, PieceSex::Male, None, true, false),
+            None
+        );
+        assert_eq!(
+            compute_patched_mask(orig, 0xB4D9_D470, KIND_BASEBOTTOMS, PieceSex::Female, None, true, false),
+            None
+        );
     }
 
     #[test]
-    fn no_tights_cull_clears_lower_and_sock_toenails_but_not_regular_pants() {
+    fn no_tights_cull_clears_lower_and_sock_toenails_on_female_only_and_skips_male() {
         let lower = mask_with_bits(&[1, 50, 210, 251]);
+        let male_lower = mask_with_bits(&[1, 50, 210]);
         let nails = mask_with_bits(&[21, 22, 25, 30]);
 
+        // Female garments: cleared as expected.
         for kind in [KIND_BASEBOTTOMS, KIND_SOCKS, KIND_UNDIES, KIND_LINGERIE] {
             assert_eq!(
-                compute_patched_mask(lower, LAYER_LOWER, kind, None, false, true),
+                compute_patched_mask(lower, LAYER_LOWER, kind, PieceSex::Female, None, false, true),
                 Some([0u8; 32])
             );
         }
         assert_eq!(
-            compute_patched_mask(nails, LAYER_NAILS, KIND_SOCKS, None, false, true),
+            compute_patched_mask(nails, LAYER_NAILS, KIND_SOCKS, PieceSex::Female, None, false, true),
             Some([0u8; 32])
         );
         assert_eq!(
-            compute_patched_mask(nails, LAYER_NAILS, KIND_BASEBOTTOMS, None, false, true),
+            compute_patched_mask(nails, LAYER_NAILS, KIND_BASEBOTTOMS, PieceSex::Female, None, false, true),
             None
         );
         assert_eq!(
@@ -980,6 +1191,7 @@ mod tests {
                 lower,
                 LAYER_LOWER,
                 KIND_PANTS,
+                PieceSex::Female,
                 Some("pantsleggings_fr1_008_compression_hw_long_full"),
                 false,
                 true,
@@ -991,6 +1203,7 @@ mod tests {
                 lower,
                 LAYER_LOWER,
                 KIND_PANTS,
+                PieceSex::Female,
                 Some("pantsjeans_fr1_001_slim_mw_long_full"),
                 false,
                 true,
@@ -1002,31 +1215,135 @@ mod tests {
                 lower,
                 LAYER_LOWER,
                 KIND_PANTS,
+                PieceSex::Female,
                 Some("pantsjeans_fr1_001_slim_mw_long_full"),
                 true,
                 true,
             ),
             Some(mask_with_bits(&[1, 50, 210]))
         );
+
+        // Male garments (Jason's pants, tights, undies, socks): ALWAYS untouched!
+        for kind in [KIND_BASEBOTTOMS, KIND_SOCKS, KIND_UNDIES, KIND_PANTS, KIND_SHORTS] {
+            assert_eq!(
+                compute_patched_mask(male_lower, LAYER_LOWER, kind, PieceSex::Male, None, true, true),
+                None,
+                "male kind {kind:#x} must never be patched"
+            );
+        }
+        assert_eq!(
+            compute_patched_mask(nails, LAYER_NAILS, KIND_SOCKS, PieceSex::Male, None, true, true),
+            None
+        );
+        // Unknown sex + male model name (e.g. Jason compression tights / male socks): untouched!
+        assert_eq!(
+            compute_patched_mask(
+                male_lower,
+                LAYER_LOWER,
+                KIND_BASEBOTTOMS,
+                PieceSex::Unknown,
+                Some("basebottomstights_mr1_007_compression_lw_full"),
+                true,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_patched_mask(
+                male_lower,
+                LAYER_LOWER,
+                KIND_PANTS,
+                PieceSex::Unknown,
+                Some("pantsleggings_mr1_002_compression_mw_long_full"),
+                true,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_patched_mask(
+                nails,
+                LAYER_NAILS,
+                KIND_SOCKS,
+                PieceSex::Unknown,
+                Some("sockssports_mr1_001_calf_full"),
+                true,
+                true,
+            ),
+            None
+        );
+        // Unknown sex without any female indicator: untouched (strict female-only gate).
+        assert_eq!(
+            compute_patched_mask(male_lower, LAYER_LOWER, KIND_UNDIES, PieceSex::Unknown, None, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn detail_style_patch_and_model_name_sex_classification_gate_to_female_only() {
+        assert!(allow_detail_style_patch(FEMALE_GENITALS_BASE, PieceSex::Unknown));
+        assert!(allow_detail_style_patch(FEMALE_GENITALS_BASE, PieceSex::Female));
+        assert!(!allow_detail_style_patch(MALE_GENITALS_BASE, PieceSex::Unknown));
+        assert!(!allow_detail_style_patch(MALE_GENITALS_BASE, PieceSex::Female));
+        assert!(!allow_detail_style_patch(MALE_GENITALS_BASE, PieceSex::Male));
+        assert!(!allow_detail_style_patch(0x04B7_A85F, PieceSex::Male));
+        assert!(!allow_detail_style_patch(0x04B7_A85F, PieceSex::Unknown));
+        assert!(allow_detail_style_patch(0x0C3E_F4A5, PieceSex::Female));
+
+        assert_eq!(sex_from_model_name("pantsleggings_fr1_008_compression_hw_long_full"), PieceSex::Female);
+        assert_eq!(sex_from_model_name("pantsleggings_fb1_007_compression_hw_long_full"), PieceSex::Female);
+        assert_eq!(sex_from_model_name("head_fr1_asi_000_m_eyes_full"), PieceSex::Female);
+        assert_eq!(sex_from_model_name("cs_f_lucia_tights_001"), PieceSex::Female);
+        assert_eq!(sex_from_model_name("basebottomstights_mr1_007_compression_lw_full"), PieceSex::Male);
+        assert_eq!(sex_from_model_name("cs_nate_pantsjeans_mb1_000_compression_mw_mid_full"), PieceSex::Male);
+        assert_eq!(sex_from_model_name("mp_m_pants_001"), PieceSex::Male);
+        assert_eq!(sex_from_model_name("generic_garment_001"), PieceSex::Unknown);
     }
 
     #[test]
     fn lazy_mask_never_calls_name_lookup_for_non_pants_or_known_leggings() {
         let lower = mask_with_bits(&[1, 50, 210, 251]);
         let mut calls = 0usize;
-        // Basebottoms: never invokes model-name lookup.
-        let r = compute_patched_mask_lazy(lower, LAYER_LOWER, KIND_BASEBOTTOMS, 0x1234, true, true, |_| {
-            calls += 1;
-            None
-        });
+        // Female basebottoms: never invokes model-name lookup.
+        let r = compute_patched_mask_lazy(
+            lower,
+            LAYER_LOWER,
+            KIND_BASEBOTTOMS,
+            PieceSex::Female,
+            0x1234,
+            true,
+            true,
+            |_| {
+                calls += 1;
+                None
+            },
+        );
         assert_eq!(r, Some([0u8; 32]));
         assert_eq!(calls, 0);
 
-        // Known pantsleggings GUID: O(1) match, zero linear model-name lookup.
+        // Male basebottoms: short-circuits with zero lookup and returns None.
+        let rm = compute_patched_mask_lazy(
+            lower,
+            LAYER_LOWER,
+            KIND_BASEBOTTOMS,
+            PieceSex::Male,
+            0x1234,
+            true,
+            true,
+            |_| {
+                calls += 1;
+                None
+            },
+        );
+        assert_eq!(rm, None);
+        assert_eq!(calls, 0);
+
+        // Known female pantsleggings GUID: O(1) match, zero linear model-name lookup.
         let r2 = compute_patched_mask_lazy(
             lower,
             LAYER_LOWER,
             KIND_PANTS,
+            PieceSex::Female,
             KNOWN_LEGGINGS_MODELS[0],
             true,
             true,
@@ -1039,18 +1356,36 @@ mod tests {
         assert_eq!(calls, 0);
 
         // Unknown pants GUID with no_tights_cull=false: zero lookup.
-        let r3 = compute_patched_mask_lazy(lower, LAYER_LOWER, KIND_PANTS, 0xDEAD_BEEF, true, false, |_| {
-            calls += 1;
-            None
-        });
+        let r3 = compute_patched_mask_lazy(
+            lower,
+            LAYER_LOWER,
+            KIND_PANTS,
+            PieceSex::Female,
+            0xDEAD_BEEF,
+            true,
+            false,
+            |_| {
+                calls += 1;
+                None
+            },
+        );
         assert_eq!(r3, Some(mask_with_bits(&[1, 50, 210])));
         assert_eq!(calls, 0);
 
         // Unknown pants GUID with no_tights_cull=true: falls back to name lookup once.
-        let r4 = compute_patched_mask_lazy(lower, LAYER_LOWER, KIND_PANTS, 0xDEAD_BEEF, false, true, |_| {
-            calls += 1;
-            Some("custom_pantsleggings_fr1")
-        });
+        let r4 = compute_patched_mask_lazy(
+            lower,
+            LAYER_LOWER,
+            KIND_PANTS,
+            PieceSex::Female,
+            0xDEAD_BEEF,
+            false,
+            true,
+            |_| {
+                calls += 1;
+                Some("custom_pantsleggings_fr1")
+            },
+        );
         assert_eq!(r4, Some([0u8; 32]));
         assert_eq!(calls, 1);
     }
