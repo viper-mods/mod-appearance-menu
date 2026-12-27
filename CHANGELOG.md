@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.1.1-beta.2
+
+- **Fixed `fallback_guard` stripping players naked after external scenes**: Bound `bbc_mods_is_scene_active()` dynamically in `bbc_host.rs` and added external-scene pause + 5.0 s post-scene grace window in `FallbackWatchdog` / `fallback_watchdog_tick` so mid-scene undressing never overwrites `last_valid`, post-scene re-dressing completes untouched, and `last_valid` cleanly re-baselines once the grace window expires.
+
 ## v2.1.1-beta.1
 
 - **Gated `keep_lower_details` and `no_tights_cull` (`src/details.rs`) strictly to female bodies & garments**: Classifies garment/detail sex via catalog `PROPS` (`FEMALE`/`MALE`), known male/female detail bases (`0xDC18_0DCE` female vs `0x6D06_9BF3` male), and drawable model names (`_fr1`/`_fb1` vs `_mr1`/`_mb1`), skipping all male garments and male detail bases so Jason's pants, shorts, tights, underwear, and socks keep their native hide masks with zero clipping.

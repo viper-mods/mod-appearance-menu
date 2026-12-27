@@ -2099,7 +2099,19 @@ impl Wardrobe {
         let addr = me.entity().address();
         let in_wardrobe_or_shop =
             crate::wardrobe_native::is_in_wardrobe() || crate::height::is_shop_menu_active();
-        crate::fallback_guard::publish_player_context(addr, in_wardrobe_or_shop);
+        let in_external_scene = crate::bbc_host::is_external_scene_active();
+        crate::fallback_guard::publish_player_context(addr, in_wardrobe_or_shop || in_external_scene);
+
+        // Pause `fallback_watchdog_tick` while an external scene is active AND for a 5.0 s
+        // post-scene grace window afterward so mid-scene undressing never overwrites `last_valid`
+        // and post-scene re-dressing is never misclassified as a forced GTA VI fallback.
+        let ext_gen_now = crate::fallback_guard::external_apply_gen();
+        if self.fallback_watchdog.sync_external_scene(in_external_scene, now, ext_gen_now) {
+            self.watchdog_last_ext_gen = ext_gen_now;
+            self.watchdog_was_in_transition = false;
+            self.watchdog_post_transition_until_ms = 0;
+            return;
+        }
 
         let live_catalog_count = crate::catalog::count().unwrap_or(0);
         let catalog_ready = !self.pieces.is_empty() || live_catalog_count > 0;

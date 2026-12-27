@@ -190,6 +190,10 @@ struct LeadWatchState {
     last_restore_ms: u64,
 }
 
+/// Post-external-scene grace window (5.0 s) during which `fallback_guard` yields so external
+/// scene mods can finish re-dressing the protagonist cleanly before `last_valid` is re-recorded.
+pub const POST_EXTERNAL_SCENE_GRACE_MS: u64 = 5_000;
+
 /// Per-protagonist (`0 = Jason`, `1 = Lucia`) fast reactive fallback watchdog with 3-strike
 /// anti-tug-of-war loop breaker.
 #[derive(Clone, Debug, Default)]
@@ -197,6 +201,9 @@ pub struct FallbackWatchdog {
     leads: [LeadWatchState; 2],
     last_seen_ext_gen: u32,
     last_ext_trigger_ms: u64,
+    in_external_scene: bool,
+    post_scene_grace_until_ms: u64,
+    needs_post_scene_rebaseline: [bool; 2],
 }
 
 impl FallbackWatchdog {
@@ -212,6 +219,50 @@ impl FallbackWatchdog {
         self.leads = [LeadWatchState::default(), LeadWatchState::default()];
         self.last_seen_ext_gen = external_apply_gen();
         self.last_ext_trigger_ms = 0;
+        self.in_external_scene = false;
+        self.post_scene_grace_until_ms = 0;
+        self.needs_post_scene_rebaseline = [false, false];
+    }
+
+    /// Updates external-scene pause & 5.0 s post-scene grace state.
+    ///
+    /// Returns `true` while the watchdog MUST stay paused (either during an active external scene
+    /// or during the 5.0 s post-scene grace window while the external mod re-dresses the ped).
+    /// When the grace window ends, the next `evaluate` call cleanly re-records `last_valid` from
+    /// the ped's restored outfit without triggering a false `naked -> clothed` revert.
+    pub fn sync_external_scene(&mut self, in_scene: bool, now_ms: u64, ext_gen: u32) -> bool {
+        if in_scene {
+            self.in_external_scene = true;
+            self.post_scene_grace_until_ms = 0;
+            self.last_seen_ext_gen = ext_gen;
+            self.last_ext_trigger_ms = 0;
+            return true;
+        }
+        if self.in_external_scene {
+            self.in_external_scene = false;
+            self.post_scene_grace_until_ms = now_ms.saturating_add(POST_EXTERNAL_SCENE_GRACE_MS);
+            self.needs_post_scene_rebaseline = [true, true];
+            self.last_seen_ext_gen = ext_gen;
+            self.last_ext_trigger_ms = 0;
+            return true;
+        }
+        if self.post_scene_grace_until_ms != 0 {
+            if now_ms < self.post_scene_grace_until_ms {
+                self.last_seen_ext_gen = ext_gen;
+                self.last_ext_trigger_ms = 0;
+                return true;
+            }
+            self.post_scene_grace_until_ms = 0;
+            self.last_seen_ext_gen = ext_gen;
+            self.last_ext_trigger_ms = 0;
+        }
+        false
+    }
+
+    /// Returns `true` if `slot` currently has a recorded `last_valid` snapshot matching `expected`.
+    #[cfg(test)]
+    pub fn last_valid_for(&self, slot: usize) -> Option<&[Item]> {
+        self.leads.get(slot)?.last_valid.as_deref()
     }
 
     /// Records a player-initiated or confirmed-valid outfit snapshot, resetting the strike counter.
@@ -280,6 +331,13 @@ impl FallbackWatchdog {
         I: Fn(u32) -> bool,
     {
         let Some(st) = self.leads.get_mut(slot) else { return None };
+        if self.in_external_scene
+            || (self.post_scene_grace_until_ms != 0 && now_ms < self.post_scene_grace_until_ms)
+        {
+            self.last_seen_ext_gen = ext_gen;
+            self.last_ext_trigger_ms = 0;
+            return None;
+        }
         let external_triggered = ext_gen != self.last_seen_ext_gen;
         if external_triggered {
             self.last_seen_ext_gen = ext_gen;
@@ -303,6 +361,18 @@ impl FallbackWatchdog {
         }
 
         let has_wearable = anchor::has_anti_reset_item(cur_items, &kind_of, &is_identity);
+
+        // Right after an external scene's 5.0 s post-scene grace window expires, cleanly re-record
+        // `st.last_valid` from the ped's restored outfit so post-scene re-dressing is adopted as
+        // the new baseline rather than misclassified as a forced GTA VI fallback!
+        if self.needs_post_scene_rebaseline[slot] {
+            self.needs_post_scene_rebaseline[slot] = false;
+            st.last_valid = Some(cur_items.to_vec());
+            st.last_valid_had_wearables = has_wearable;
+            st.strikes = 0;
+            st.tripped = false;
+            return None;
+        }
 
         // Case 1: 0-wearable bare outfit (prime trigger for GTA VI's jeans+tank fallback).
         // Always record the bare state into `st.last_valid` first so stripping naked via BBC
@@ -1175,5 +1245,97 @@ mod tests {
         assert!(out[..n].contains(&0x1111_0000));
         assert!(out[..n].contains(&0x2222_0000));
         assert_eq!(drain_wardrobe_changed(&mut out), 0);
+    }
+
+    #[test]
+    fn external_scene_pauses_watchdog_and_post_scene_grace_allows_redress_then_resumes() {
+        const JASON_MODEL: u64 = 0xFBF1_DAE4_1545_B75D;
+        const HEAD_PC: u32 = 0x1001;
+        const HAIR_PC: u32 = 0x1002;
+        const BODY_UP_PC: u32 = 0x1003;
+        const BODY_LO_PC: u32 = 0x1004;
+        const FB_TOP: u32 = 0x2001;
+        const FB_PANTS: u32 = 0x2002;
+        const FB_SHOES: u32 = 0x2003;
+        let kind_of = |h: u32| -> Option<u32> {
+            match h {
+                HEAD_PC => Some(0x378A_D10C),
+                HAIR_PC => Some(0x864B_03AE),
+                BODY_UP_PC => Some(0x84E8_D404),
+                BODY_LO_PC => Some(0x4492_5BFD),
+                FB_TOP => Some(0xB717_4333),   // tshirts
+                FB_PANTS => Some(0x1D4C_528A), // pants
+                FB_SHOES => Some(0xD7C6_BADD), // shoes
+                _ => None,
+            }
+        };
+        let is_id = |h: u32| matches!(h, HEAD_PC | HAIR_PC | BODY_UP_PC | BODY_LO_PC);
+
+        let clothed = vec![
+            it(HEAD_PC),
+            it(HAIR_PC),
+            it(BODY_UP_PC),
+            it(BODY_LO_PC),
+            it(FB_TOP),
+            it(FB_PANTS),
+            it(FB_SHOES),
+        ];
+        let naked = vec![
+            it(HEAD_PC),
+            it(HAIR_PC),
+            it(BODY_UP_PC),
+            it(BODY_LO_PC),
+        ];
+
+        let mut wd = FallbackWatchdog::default();
+        wd.record_valid_outfit(0, JASON_MODEL, &clothed, true, kind_of, is_id);
+        assert_eq!(wd.last_valid_for(0), Some(clothed.as_slice()));
+
+        // 1. External scene starts: `bbc_mods` strips Jason naked (ext_gen bumps).
+        //    Watchdog MUST pause and MUST NOT overwrite `last_valid` with naked mid-scene state.
+        assert!(wd.sync_external_scene(true, 10_000, 1));
+        assert_eq!(
+            wd.evaluate(0, JASON_MODEL, &naked, true, 1, false, true, true, 10_250, false, kind_of, is_id),
+            None
+        );
+        assert_eq!(wd.last_valid_for(0), Some(clothed.as_slice()));
+
+        // 2. Scene ends at t=20_000: enters 5.0 s post-scene grace window (until 25_000).
+        //    `bbc_mods` re-dresses Jason at t=20_700 (ext_gen bumps to 2) -> MUST NOT revert!
+        assert!(wd.sync_external_scene(false, 20_000, 1));
+        assert!(wd.sync_external_scene(false, 20_700, 2));
+        assert_eq!(
+            wd.evaluate(0, JASON_MODEL, &clothed, true, 2, false, true, true, 20_700, false, kind_of, is_id),
+            None
+        );
+        assert!(wd.sync_external_scene(false, 24_999, 2));
+
+        // 3. Grace window expires at t=25_000: next evaluate cleanly re-records `last_valid`
+        //    from the restored outfit without triggering a false revert.
+        assert!(!wd.sync_external_scene(false, 25_000, 2));
+        assert_eq!(
+            wd.evaluate(0, JASON_MODEL, &clothed, true, 2, false, true, true, 25_000, false, kind_of, is_id),
+            None
+        );
+        assert_eq!(wd.last_valid_for(0), Some(clothed.as_slice()));
+
+        // 4. After grace expires, normal forced fallback (`naked -> multi-category outerwear`)
+        //    STILL triggers cleanly!
+        wd.record_valid_outfit(0, JASON_MODEL, &naked, true, kind_of, is_id);
+        let act = wd.evaluate(
+            0,
+            JASON_MODEL,
+            &clothed,
+            true,
+            3,
+            false,
+            true,
+            true,
+            30_000,
+            false,
+            kind_of,
+            is_id,
+        );
+        assert_eq!(act, Some(FallbackAction::RestoreLastValid(naked)));
     }
 }
