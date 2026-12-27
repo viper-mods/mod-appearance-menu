@@ -43,8 +43,8 @@ pub(crate) const VARIANT_MODEL: usize = 8;
 pub(crate) const HIDES: usize = 0x60;
 pub(crate) const HIDE_COUNT: usize = 0x68;
 pub(crate) const HIDE_SIZE: usize = 36;
-const PROPS: usize = 0x30;
-const PROP_COUNT: usize = 0x38;
+pub(crate) const PROPS: usize = 0x30;
+pub(crate) const PROP_COUNT: usize = 0x38;
 /// The property that names a piece's default variant, and the game's usual variant.
 const PROP_DEFAULT: u32 = 0x1C65_C1AA;
 const USUAL_VARIANT: u32 = 0x44E2_1C90;

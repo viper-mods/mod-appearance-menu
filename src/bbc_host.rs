@@ -35,6 +35,7 @@ static EXT_FEMALE_GENITAL_EQUIPPED: AtomicBool = AtomicBool::new(false);
 static FN_VI_BODY_SET_EXT_MENU_OPEN: AtomicUsize = AtomicUsize::new(0);
 static FN_VI_BODY_NOTIFY_EXT_EDIT: AtomicUsize = AtomicUsize::new(0);
 static FN_BBC_MODS_SET_EXT_MENU_OPEN: AtomicUsize = AtomicUsize::new(0);
+static FN_BBC_MODS_IS_SCENE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns `true` once `bbc_host::install` has executed.
 pub fn has_ran() -> bool {
@@ -877,6 +878,20 @@ mod runtime {
             FN_BBC_MODS_SET_EXT_MENU_OPEN.store(set_fn as usize, Ordering::Release);
             viper::log!("bbc_host: bound bbc_mods VISF menu-gate export (bbc_mods_set_external_menu_open)");
         }
+        let scene_fn = (k32.get_proc_address)(hmod, b"bbc_mods_is_scene_active\0".as_ptr());
+        if !scene_fn.is_null() {
+            FN_BBC_MODS_IS_SCENE_ACTIVE.store(scene_fn as usize, Ordering::Release);
+            viper::log!("bbc_host: bound bbc_mods scene-state export (bbc_mods_is_scene_active)");
+        }
+    }
+
+    pub fn is_external_scene_active() -> bool {
+        let fp = FN_BBC_MODS_IS_SCENE_ACTIVE.load(Ordering::Acquire);
+        if fp != 0 {
+            let f: unsafe extern "C" fn() -> bool = unsafe { core::mem::transmute(fp) };
+            return unsafe { f() };
+        }
+        false
     }
 
     pub fn set_vi_body_external_menu_open(open: bool) {
@@ -1086,6 +1101,9 @@ mod runtime {
     pub fn load_plugins(_bbc_bundled: bool) {}
     pub fn set_vi_body_external_menu_open(_open: bool) {}
     pub fn notify_vi_body_external_appearance_edit(_delay_ms: u32) {}
+    pub fn is_external_scene_active() -> bool {
+        false
+    }
     pub fn should_defer_for_companion() -> bool {
         false
     }
@@ -1206,6 +1224,13 @@ pub fn set_vi_body_external_menu_open(open: bool) {
 /// piercing, and tattoo edits into `grooming_state.json` once the outfit apply settles.
 pub fn notify_vi_body_external_appearance_edit(delay_ms: u32) {
     runtime::notify_vi_body_external_appearance_edit(delay_ms);
+}
+
+/// Returns `true` while an external companion scene runtime (e.g. `bbc_mods`) reports an active
+/// scene via `bbc_mods_is_scene_active()`, so `fallback_guard` pauses and never overwrites
+/// `last_valid` with mid-scene states or reverts post-scene re-dressing.
+pub fn is_external_scene_active() -> bool {
+    runtime::is_external_scene_active()
 }
 
 /// Initializes native BBC plugin loading once per process when `enabled` is `true`.
