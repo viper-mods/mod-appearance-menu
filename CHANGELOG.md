@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.2-beta.1
+
+- **Fixed missing eyes on custom-head preset restore (`src/lib.rs`, `src/fast.rs`)**: `merge_body_only` and `fast::prepare_with_fallbacks` now preserve the ped's live critical anatomical body parts (`Head`, `Eyes / Eyeballs`, `Eyes / Eye caps`, `Teeth / Shape`, `Upper body`, `Lower body`) whenever a restored preset's piece for that slot is not yet indexed in the live catalog at boot (e.g. `FD4988A1` `Eyes eyeballs 1999`) or is refused by GTA VI, preventing hollow eye sockets on relaunch.
+- **Fixed Face Sculptor `err=2` permanent bind failure after custom-head swaps (`src/face_sculpt.rs`)**: Replaced the hard `fb_l_eyeball`/`fb_r_eyeball` requirement in `bind_set` with a RAGE-safe head coordinate frame hierarchy (`Eyeballs` -> cached `SKEL_Head`-local basis rotated by live `world_rot(SKEL_Head)` -> `earrig_l/r_canal` pair -> `bm_l/r_mastoid2` pair -> ped `Mat34V`) and fixed `tick()` to always accept rebound `FsSet` targets on `skel_changed` so teeth, ears, head, and neck sliders stay live even if eyeball sub-skeleton bones are absent or mid-stream.
+
 ## v2.1.1
 
 - **Gated `keep_lower_details` and `no_tights_cull` (`src/details.rs`) strictly to female bodies & garments**: Classifies garment/detail sex via catalog `PROPS` (`FEMALE`/`MALE`), known male/female detail bases (`0xDC18_0DCE` female vs `0x6D06_9BF3` male), and drawable model names (`_fr1`/`_fb1` vs `_mr1`/`_mb1`), skipping all male garments and male detail bases so Jason's pants, shorts, tights, underwear, and socks keep their native hide masks with zero clipping.

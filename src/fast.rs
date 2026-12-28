@@ -72,15 +72,39 @@ fn allow(i: Item) {
 
 /// Starts streaming an outfit.
 pub fn prepare(g: &Game<'_>, want: &[Item]) -> Result<Ready> {
+    prepare_with_fallbacks(g, want, &[], |_| None)
+}
+
+/// Starts streaming an outfit, preserving the ped's live critical anatomical body parts
+/// (head, eyeballs, eye caps, teeth, upper/lower body) whenever GTA VI refuses a preset's
+/// replacement piece for that slot so a partial/unloaded preset never leaves eyes or teeth missing.
+pub fn prepare_with_fallbacks<K: Fn(u32) -> Option<u32>>(
+    g: &Game<'_>,
+    want: &[Item],
+    live_current: &[Item],
+    kind_of: K,
+) -> Result<Ready> {
     if supported() {
         for &i in want.iter().filter(|&&i| has_style(i)) {
             allow(i);
         }
     }
     let outfit = Outfit::new(g)?;
-    let items: Vec<Item> = want.iter().copied().filter(|&i| outfit.add(g, i).is_ok()).collect();
+    let mut items: Vec<Item> = want.iter().copied().filter(|&i| outfit.add(g, i).is_ok()).collect();
     for i in want.iter().filter(|i| !items.contains(i)) {
         viper::log!("appearance: refused piece {:08X} style {:08X}", i.hash, i.variant);
+    }
+    if items.len() < want.len() && !live_current.is_empty() {
+        for fb in crate::critical_body_fallbacks(live_current, &items, kind_of) {
+            if outfit.add(g, fb).is_ok() {
+                viper::log!(
+                    "appearance: preserved live critical body part {:08X} style {:08X} after preset piece refused",
+                    fb.hash,
+                    fb.variant
+                );
+                items.push(fb);
+            }
+        }
     }
     // SAFETY: inside VIper's hook, where actions and timers run; a handle of our own.
     if items.is_empty() || !unsafe { engine::outfit_request(outfit.handle()) } {
