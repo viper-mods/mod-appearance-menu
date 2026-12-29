@@ -1,6 +1,6 @@
 # Changelog
 
-## v2.1.2-beta.2
+## v2.1.2
 
 - **Fixed missing eyes on custom-head preset restore (`src/lib.rs`, `src/fast.rs`)**: `merge_body_only` and `fast::prepare_with_fallbacks` now preserve the ped's live critical anatomical body parts (`Head`, `Eyes / Eyeballs`, `Eyes / Eye caps`, `Teeth / Shape`, `Upper body`, `Lower body`) whenever a restored preset's piece for that slot is not yet indexed in the live catalog at boot (e.g. `FD4988A1` `Eyes eyeballs 1999`) or is refused by GTA VI, preventing hollow eye sockets on relaunch.
 - **Fixed Face Sculptor `err=2` permanent bind failure after custom-head swaps (`src/face_sculpt.rs`)**: Replaced the hard `fb_l_eyeball`/`fb_r_eyeball` requirement in `bind_set` with a RAGE-safe head coordinate frame hierarchy (`Eyeballs` -> cached `SKEL_Head`-local basis rotated by live `world_rot(SKEL_Head)` -> `earrig_l/r_canal` pair -> `bm_l/r_mastoid2` pair -> ped `Mat34V`) and fixed `tick()` to always accept rebound `FsSet` targets on `skel_changed` so teeth, ears, head, and neck sliders stay live even if eyeball sub-skeleton bones are absent or mid-stream.
