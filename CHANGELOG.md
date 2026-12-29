@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.1.4
+
+- **Fixed AM presets & Body Only persistence wiping in-game tattoos (`src/lib.rs`, `src/presets.rs`)**:
+  - In GTA VI, every in-game tattoo is a MetaPed outfit item under `"Tattoos / ..."` (`kinds.rs`). Applying or auto-restoring an AM preset saved without tattoos previously stripped all live tattoos (and forced players into a tattoo-shop vs skin-tone tug-of-war).
+  - Added `is_tattoo_kind` + `preserve_live_tattoos` across `merge_body_only`, `wear()`, `try_restore_pin()`, `try_restore_saved_body()`, and `try_apply_staged()` so live in-game tattoos are automatically preserved whenever a preset doesn't explicitly override that tattoo slot, while AM's custom skin tone / tan / oil / head cleanly re-applies after exiting a tattoo shop without wiping tattoos.
+  - Excluded tattoo kinds from `Body Only` `saved_body` snapshots (`update_saved_body_for_slot`) so adding OR removing tattoos at an in-game tattoo shop is always respected.
+
 ## v2.1.3
 
 - **Runtime-agnostic 4-layer RAGE9 `sga::Buffer` GPU vertex refresh for Face Sculptor mesh sliders (`src/face_mesh.rs`)**: Preserves the owning `grcVertexBuffer*` (`sga_buf`) discovered during the `CPedDrawHandler` walk and extends `gpu_refresh()` beyond `larp_refresh` (now scanning both host `.exe` and PEB-loaded helper DLLs) and `0x009B_1CC0` with **Path 3 (`gbuf_create_resource` `0x0006_DC20` + `sgaDevice_CreatePlacedSRV` `0x04EC_C800`)** and **Path 4 (`SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` WC lock)** — all inside the leaf x64 VEH guard — so all 17 Face Sculptor mesh sliders render live on `vodka-9-bbc` and every other runtime on both vanilla and swapped `0x4042` heads.

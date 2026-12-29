@@ -1042,8 +1042,9 @@ impl Wardrobe {
                     (merged, format!("Wearing preset (body only): {}", p.name))
                 }
                 _ => {
-                    let target = body_hair::apply_to_items(&p.items, &p.body_hair, |h| self.piece_kind_of(h), &[])
+                    let mut target = body_hair::apply_to_items(&p.items, &p.body_hair, |h| self.piece_kind_of(h), &[])
                         .unwrap_or_else(|| p.items.clone());
+                    self.preserve_tattoos_onto(&now, &mut target);
                     self.sync_body_hair_from_preset(g, model, &p);
                     if self.preset_mode == PresetMode::BodyOnly {
                         if let Some(slot) = lead_slot {
@@ -1259,6 +1260,7 @@ impl Wardrobe {
                 target = updated;
             }
         }
+        self.preserve_tattoos_onto(current_items, &mut target);
         // Consume the pending staged edits and update last_seen.
         let staged_preset = staged.preset.clone();
         self.profiles.leads[slot].staged.clear();
@@ -1390,8 +1392,10 @@ impl Wardrobe {
             }
             merged
         } else {
-            body_hair::apply_to_items(&p.items, &p.body_hair, |h| self.piece_kind_of(h), refused)
-                .unwrap_or_else(|| p.items.clone())
+            let mut full = body_hair::apply_to_items(&p.items, &p.body_hair, |h| self.piece_kind_of(h), refused)
+                .unwrap_or_else(|| p.items.clone());
+            self.preserve_tattoos_onto(current_items, &mut full);
+            full
         };
         let target = self.apply_cbbe_compat_filter(current_items, target);
         if target.is_empty() {

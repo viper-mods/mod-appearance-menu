@@ -2135,14 +2135,49 @@ pub(crate) fn critical_body_fallbacks<K: Fn(u32) -> Option<u32>>(
     fallbacks
 }
 
+/// Returns `true` if `kind_hash` is a GTA VI tattoo slot (`"Tattoos / ..."` in `kinds::KINDS`).
+#[inline]
+pub(crate) fn is_tattoo_kind(kind_hash: u32) -> bool {
+    kinds::find(kind_hash).is_some_and(|(game, place)| {
+        place.starts_with("Tattoos") || game.starts_with("tattoo")
+    })
+}
+
+/// Preserves live in-game tattoo pieces from `current` onto `target` whenever `target` does not
+/// already specify a tattoo for that tattoo `kind_hash` (so applying or restoring an AM preset
+/// never wipes tattoos purchased at an in-game tattoo shop, while presets that explicitly include
+/// a tattoo for a slot still override that slot).
+pub(crate) fn preserve_live_tattoos<K: Fn(u32) -> Option<u32>>(
+    current: &[Item],
+    target: &mut Vec<Item>,
+    kind_of: K,
+) {
+    let mut covered: BTreeSet<u32> = target
+        .iter()
+        .filter_map(|i| kind_of(i.hash))
+        .filter(|&k| is_tattoo_kind(k))
+        .collect();
+    for &item in current {
+        let Some(k) = kind_of(item.hash) else { continue };
+        if is_tattoo_kind(k)
+            && !covered.contains(&k)
+            && !target.iter().any(|existing| existing.hash == item.hash)
+        {
+            covered.insert(k);
+            target.push(item);
+        }
+    }
+}
+
 /// Merges `preset` (or a persisted body profile) onto `current` in Body-Only mode:
 /// - Keeps ALL wearable clothing/wardrobe/footwear/headwear/accessory items currently on the ped
 ///   (so the player can freely change clothes in the regular in-game wardrobe).
 /// - Replaces identity/body items (Body parts, Body shape morphs, Hair, all 10 body/genital hair
-///   kinds, Face, Skin, Makeup, Marks, Piercings, Nails, Tattoos) with those from `preset`.
+///   kinds, Face, Skin, Makeup, Marks, Nails) with those from `preset`.
 /// - Preserves any critical anatomical body part (`Head`, `Eyeballs`, `Eye caps`, `Teeth`,
-///   `Upper body`, `Lower body`) from `current` if `preset` does not supply a recognized piece for
-///   that kind (preventing missing eyes/teeth when an unindexed preset piece is skipped at boot).
+///   `Upper body`, `Lower body`) AND any live in-game tattoo (`Tattoos / ...`) from `current`
+///   whenever `preset` does not supply a recognized piece for that kind (preventing missing eyes
+///   on boot or wiped in-game tattoos on preset restore).
 fn merge_body_only<F: Fn(u32) -> bool, K: Fn(u32) -> Option<u32>>(
     current: &[Item],
     preset: &[Item],
@@ -2156,7 +2191,10 @@ fn merge_body_only<F: Fn(u32) -> bool, K: Fn(u32) -> Option<u32>>(
         .copied()
         .filter(|i| {
             !is_identity(i.hash)
-                || kind_of(i.hash).is_some_and(|k| CRITICAL_BODY_KINDS.contains(&k) && !covered_kinds.contains(&k))
+                || kind_of(i.hash).is_some_and(|k| {
+                    (CRITICAL_BODY_KINDS.contains(&k) || is_tattoo_kind(k))
+                        && !covered_kinds.contains(&k)
+                })
         })
         .collect();
     for item in preset_identity {
@@ -4495,6 +4533,12 @@ impl Wardrobe {
         false
     }
 
+    /// Preserves live in-game tattoo pieces from `current` onto `target` whenever `target` does
+    /// not already include a tattoo for that tattoo slot.
+    pub(crate) fn preserve_tattoos_onto(&self, current: &[Item], target: &mut Vec<Item>) {
+        preserve_live_tattoos(current, target, |h| self.piece_kind_of(h));
+    }
+
     /// Applies only identity/body/morph/hair items from `preset` (or saved body profile) onto
     /// `current`, preserving all current wearable clothing, accessory, and earring/piercing items.
     fn merge_preset_body_only(&self, current: &[Item], preset: &[Item]) -> Vec<Item> {
@@ -5890,7 +5934,10 @@ impl Wardrobe {
         let is_id = |h: u32| {
             by_hash.get(&h).map_or(false, |&k| {
                 let p = &pieces[k];
-                if p.slot == Slot::Piercing || anchor::is_piercing_kind(p.kind_hash) {
+                if p.slot == Slot::Piercing
+                    || anchor::is_piercing_kind(p.kind_hash)
+                    || is_tattoo_kind(p.kind_hash)
+                {
                     return false;
                 }
                 is_identity_piece(p.body, p.slot, p.kind)
@@ -11117,6 +11164,69 @@ mod tests {
         let accepted = vec![Item { hash: CUSTOM_HEAD, variant: 0 }];
         let fb = critical_body_fallbacks(&live_current, &accepted, kind_of);
         assert_eq!(fb, vec![Item { hash: VANILLA_EYEBALLS, variant: 0 }]);
+    }
+
+    #[test]
+    fn preset_apply_and_body_only_preserve_live_ingame_tattoos_without_blocking_skin_restore() {
+        const KIND_SKIN_TONE: u32 = 0x2B7F_9BC8; // Skin / Skin tone
+        const KIND_TATTOO_CHEST: u32 = 0x2828_6D14; // Tattoos / Torso / Chest / Center
+        const KIND_TATTOO_ARM: u32 = 0x2E3F_F261; // Tattoos / Arms / Sleeve / Left
+        const KIND_SHIRT: u32 = 0x1B3E_549C; // shirts
+
+        assert!(is_tattoo_kind(KIND_TATTOO_CHEST));
+        assert!(is_tattoo_kind(KIND_TATTOO_ARM));
+        assert!(!is_tattoo_kind(KIND_SKIN_TONE));
+        assert!(!is_tattoo_kind(KIND_SHIRT));
+
+        const VANILLA_SKIN: u32 = 0xC001;
+        const PRESET_SKIN_103: u32 = 0xC002;
+        const LIVE_CHEST_TAT: u32 = 0xD001;
+        const LIVE_ARM_TAT: u32 = 0xD002;
+        const PRESET_CHEST_TAT: u32 = 0xD003;
+        const SHIRT: u32 = 0xE001;
+
+        let kind_of = |h: u32| match h {
+            VANILLA_SKIN | PRESET_SKIN_103 => Some(KIND_SKIN_TONE),
+            LIVE_CHEST_TAT | PRESET_CHEST_TAT => Some(KIND_TATTOO_CHEST),
+            LIVE_ARM_TAT => Some(KIND_TATTOO_ARM),
+            SHIRT => Some(KIND_SHIRT),
+            _ => None,
+        };
+        let is_identity = |h: u32| {
+            matches!(kind_of(h), Some(KIND_SKIN_TONE | KIND_TATTOO_CHEST | KIND_TATTOO_ARM))
+        };
+
+        // Scenario 1: Player exited tattoo shop (vanilla skin + 2 live tattoos), AM restores
+        // `hot head` (custom skin 103, 0 tattoos) in Body Only mode -> custom skin restored AND
+        // both live tattoos preserved!
+        let current = vec![
+            Item { hash: VANILLA_SKIN, variant: 0 },
+            Item { hash: LIVE_CHEST_TAT, variant: 0 },
+            Item { hash: LIVE_ARM_TAT, variant: 0 },
+            Item { hash: SHIRT, variant: 1 },
+        ];
+        let preset_no_tats = vec![Item { hash: PRESET_SKIN_103, variant: 0 }];
+        let merged = merge_body_only(&current, &preset_no_tats, is_identity, kind_of);
+        let hashes: Vec<u32> = merged.iter().map(|i| i.hash).collect();
+        assert!(hashes.contains(&PRESET_SKIN_103), "preset skin tone must be restored");
+        assert!(!hashes.contains(&VANILLA_SKIN), "vanilla skin must be replaced by preset skin");
+        assert!(hashes.contains(&LIVE_CHEST_TAT), "live chest tattoo must be preserved");
+        assert!(hashes.contains(&LIVE_ARM_TAT), "live arm tattoo must be preserved");
+        assert!(hashes.contains(&SHIRT), "wearable shirt must be preserved");
+        // Idempotent (no restore loop!).
+        assert_eq!(merge_body_only(&merged, &preset_no_tats, is_identity, kind_of), merged);
+
+        // Scenario 2: Full-mode `preserve_live_tattoos` keeps live arm tattoo while letting an
+        // explicit preset chest tattoo override the chest slot.
+        let mut full_target = vec![
+            Item { hash: PRESET_SKIN_103, variant: 0 },
+            Item { hash: PRESET_CHEST_TAT, variant: 0 },
+        ];
+        preserve_live_tattoos(&current, &mut full_target, kind_of);
+        let full_hashes: Vec<u32> = full_target.iter().map(|i| i.hash).collect();
+        assert!(full_hashes.contains(&PRESET_CHEST_TAT), "explicit preset tattoo must stay");
+        assert!(!full_hashes.contains(&LIVE_CHEST_TAT), "overridden chest slot must not duplicate");
+        assert!(full_hashes.contains(&LIVE_ARM_TAT), "uncovered live arm tattoo must be preserved");
     }
 
     #[test]
