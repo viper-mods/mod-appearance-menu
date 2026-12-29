@@ -1,14 +1,11 @@
 # Changelog
 
-## v2.1.3-beta.2
+## v2.1.3
 
+- **Runtime-agnostic 4-layer RAGE9 `sga::Buffer` GPU vertex refresh for Face Sculptor mesh sliders (`src/face_mesh.rs`)**: Preserves the owning `grcVertexBuffer*` (`sga_buf`) discovered during the `CPedDrawHandler` walk and extends `gpu_refresh()` beyond `larp_refresh` (now scanning both host `.exe` and PEB-loaded helper DLLs) and `0x009B_1CC0` with **Path 3 (`gbuf_create_resource` `0x0006_DC20` + `sgaDevice_CreatePlacedSRV` `0x04EC_C800`)** and **Path 4 (`SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` WC lock)** — all inside the leaf x64 VEH guard — so all 17 Face Sculptor mesh sliders render live on `vodka-9-bbc` and every other runtime on both vanilla and swapped `0x4042` heads.
 - **Fixed `fallback_guard` blocking car-trunk & Wardrobe outfit changes in `Body Only` and `Full` modes (`src/presets.rs`, `src/fallback_guard.rs`)**:
   - `PresetMode::BodyOnly` now sets `naked_fallback_only = true` in `fallback_watchdog_tick` so player clothing is never reverted in `Body Only` mode (only forced `naked -> multi-category stock fallback` swaps are caught).
   - Added native car-trunk detection (`Door::Trunk` open ratio `> 0.05` within `6.0 m` on foot + 3.0 s trunk-close grace window + `FallbackWatchdog::note_deliberate_outfit_change`) so car-trunk outfit swaps are adopted as `last_valid` and never reverted even in `Full` or `Clothing Only` modes.
-
-## v2.1.3-beta.1
-
-- **Runtime-agnostic 4-layer RAGE9 `sga::Buffer` GPU vertex refresh for Face Sculptor mesh sliders (`src/face_mesh.rs`)**: Preserves the owning `grcVertexBuffer*` (`sga_buf`) discovered during the `CPedDrawHandler` walk and extends `gpu_refresh()` beyond `larp_refresh` (now scanning both host `.exe` and PEB-loaded helper DLLs) and `0x009B_1CC0` with **Path 3 (`gbuf_create_resource` `0x0006_DC20` + `sgaDevice_CreatePlacedSRV` `0x04EC_C800`)** and **Path 4 (`SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` WC lock)** — all inside the leaf x64 VEH guard — so all 17 Face Sculptor mesh sliders render live on `vodka-9-bbc` and every other runtime on both vanilla and swapped `0x4042` heads.
 
 ## v2.1.2
 
