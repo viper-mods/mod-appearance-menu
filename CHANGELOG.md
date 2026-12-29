@@ -1,6 +1,6 @@
 # Changelog
 
-## v2.1.4-beta.1
+## v2.1.4
 
 - **Fixed AM presets & Body Only persistence wiping in-game tattoos (`src/lib.rs`, `src/presets.rs`)**:
   - In GTA VI, every in-game tattoo is a MetaPed outfit item under `"Tattoos / ..."` (`kinds.rs`). Applying or auto-restoring an AM preset saved without tattoos previously stripped all live tattoos (and forced players into a tattoo-shop vs skin-tone tug-of-war).
