@@ -817,6 +817,231 @@ pub fn fs_mapping(s: &FsSet, n: i32, count: i32, map: &[i16]) -> bool {
     true
 }
 
+// --- Pure Head Coordinate Frame Builder with RAGE Fallbacks (host-testable!) ---------------------
+
+fn sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    let mut g = x * 0.5 + 0.5;
+    for _ in 0..7 {
+        g = 0.5 * (g + x / g);
+    }
+    g
+}
+
+fn vec_norm(v: &mut [f32; 3]) -> bool {
+    let l = sqrt_f32(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if !(l > 1e-6) || !l.is_finite() {
+        return false;
+    }
+    v[0] /= l;
+    v[1] /= l;
+    v[2] /= l;
+    true
+}
+
+#[inline]
+fn qrot(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let ux = q[1] * v[2] - q[2] * v[1];
+    let uy = q[2] * v[0] - q[0] * v[2];
+    let uz = q[0] * v[1] - q[1] * v[0];
+    let uux = q[1] * uz - q[2] * uy;
+    let uuy = q[2] * ux - q[0] * uz;
+    let uuz = q[0] * uy - q[1] * ux;
+    [
+        v[0] + 2.0 * (q[3] * ux + uux),
+        v[1] + 2.0 * (q[3] * uy + uuy),
+        v[2] + 2.0 * (q[3] * uz + uuz),
+    ]
+}
+
+/// Which bone/matrix source established the head orthonormal basis `[side, up, fwd]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HeadBasisSource {
+    Eyeballs = 1,
+    CachedHeadRot = 2,
+    EarPair = 3,
+    MastoidPair = 4,
+    PedMatrix = 5,
+}
+
+impl HeadBasisSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Eyeballs => "eyeballs",
+            Self::CachedHeadRot => "head_rot_cache",
+            Self::EarPair => "ear_pair",
+            Self::MastoidPair => "mastoid_pair",
+            Self::PedMatrix => "ped_matrix",
+        }
+    }
+}
+
+/// Inputs for building a ped's head orthonormal frame `[side, up, fwd]` even when
+/// `fb_l_eyeball` / `fb_r_eyeball` sub-skeleton bones are absent (e.g., custom/NPC heads or
+/// mid-stream eye swaps).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeadBasisInputs {
+    pub eye_l: Option<[f32; 3]>,
+    pub eye_r: Option<[f32; 3]>,
+    pub head: Option<[f32; 3]>,
+    pub neck: Option<[f32; 3]>,
+    pub head_rot: Option<[f32; 4]>,
+    pub cached_head_local: Option<[[f32; 3]; 3]>,
+    pub ear_l: Option<[f32; 3]>,
+    pub ear_r: Option<[f32; 3]>,
+    pub mastoid_l: Option<[f32; 3]>,
+    pub mastoid_r: Option<[f32; 3]>,
+    /// Any anterior head/face bone (e.g. `fb_teeth_root_top`, `fb_teeth_root_bot`, `bm_throat2`)
+    /// relative to `head`, or `head - bm_occipitalis`, or ped entity forward (`r1`).
+    pub fwd_hint: Option<[f32; 3]>,
+    /// Entity `Mat34V` (`ped + 0x40`) axes: `(right, forward, up)`.
+    pub ped_axes: Option<([f32; 3], [f32; 3], [f32; 3])>,
+}
+
+/// Converts a world-space head basis `[side, up, fwd]` into `SKEL_Head`'s local frame using
+/// `world_rot(SKEL_Head)` so it can be re-projected accurately even if eyeballs later disappear.
+pub fn cache_head_local_basis(q_head: [f32; 4], dirs: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
+    let n2 = q_head[0] * q_head[0] + q_head[1] * q_head[1] + q_head[2] * q_head[2] + q_head[3] * q_head[3];
+    if !n2.is_finite() || n2 <= 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / sqrt_f32(n2);
+    let qc = [-q_head[0] * inv, -q_head[1] * inv, -q_head[2] * inv, q_head[3] * inv];
+    let mut out = [[0.0f32; 3]; 3];
+    for i in 0..3 {
+        let mut v = qrot(qc, dirs[i]);
+        if !vec_norm(&mut v) {
+            return None;
+        }
+        out[i] = v;
+    }
+    Some(out)
+}
+
+fn ortho_pair_basis(
+    left: [f32; 3],
+    right: [f32; 3],
+    head: [f32; 3],
+    neck: [f32; 3],
+    fwd_hint: Option<[f32; 3]>,
+) -> Option<[[f32; 3]; 3]> {
+    let mut side = [left[0] - right[0], left[1] - right[1], left[2] - right[2]];
+    let mut up = [head[0] - neck[0], head[1] - neck[1], head[2] - neck[2]];
+    if !vec_norm(&mut side) {
+        return None;
+    }
+    let du = up[0] * side[0] + up[1] * side[1] + up[2] * side[2];
+    for i in 0..3 {
+        up[i] -= side[i] * du;
+    }
+    if !vec_norm(&mut up) {
+        return None;
+    }
+    let mut fwd = [
+        side[1] * up[2] - side[2] * up[1],
+        side[2] * up[0] - side[0] * up[2],
+        side[0] * up[1] - side[1] * up[0],
+    ];
+    if !vec_norm(&mut fwd) {
+        return None;
+    }
+    if let Some(hint) = fwd_hint {
+        if (hint[0] + hint[1] + hint[2]).is_finite()
+            && fwd[0] * hint[0] + fwd[1] * hint[1] + fwd[2] * hint[2] < 0.0
+        {
+            fwd = [-fwd[0], -fwd[1], -fwd[2]];
+        }
+    }
+    Some([side, up, fwd])
+}
+
+/// Builds the orthonormal head basis `[side, up, fwd]` with RAGE-safe fallbacks so Face Sculptor
+/// never fails with `err=2` when eyeball sub-skeleton bones are absent or mid-stream.
+pub fn build_head_basis(inp: &HeadBasisInputs) -> Option<([[f32; 3]; 3], HeadBasisSource)> {
+    // 1. Primary (exact): `fb_l_eyeball` + `fb_r_eyeball` + `skel_head` + `skel_neck1`.
+    if let (Some(el), Some(er), Some(hd), Some(nk)) = (inp.eye_l, inp.eye_r, inp.head, inp.neck) {
+        let em = [
+            (el[0] + er[0]) * 0.5 - hd[0],
+            (el[1] + er[1]) * 0.5 - hd[1],
+            (el[2] + er[2]) * 0.5 - hd[2],
+        ];
+        if let Some(dirs) = ortho_pair_basis(el, er, hd, nk, Some(em)) {
+            return Some((dirs, HeadBasisSource::Eyeballs));
+        }
+    }
+
+    // 2. Fallback 1: cached `SKEL_Head`-local basis rotated by live `world_rot(SKEL_Head)`.
+    if let (Some(q_head), Some(local)) = (inp.head_rot, inp.cached_head_local) {
+        let n2 = q_head[0] * q_head[0] + q_head[1] * q_head[1] + q_head[2] * q_head[2] + q_head[3] * q_head[3];
+        if n2.is_finite() && n2 > 1e-8 {
+            let inv = 1.0 / sqrt_f32(n2);
+            let q = [q_head[0] * inv, q_head[1] * inv, q_head[2] * inv, q_head[3] * inv];
+            let mut s = qrot(q, local[0]);
+            let mut u = qrot(q, local[1]);
+            let mut f = qrot(q, local[2]);
+            if vec_norm(&mut s) && vec_norm(&mut u) && vec_norm(&mut f) {
+                return Some(([s, u, f], HeadBasisSource::CachedHeadRot));
+            }
+        }
+    }
+
+    // 3. Fallback 2a: bilateral ear canal pair (`earrig_l_canal` / `earrig_r_canal`).
+    if let (Some(l), Some(r), Some(hd), Some(nk)) = (inp.ear_l, inp.ear_r, inp.head, inp.neck) {
+        if let Some(dirs) = ortho_pair_basis(l, r, hd, nk, inp.fwd_hint) {
+            return Some((dirs, HeadBasisSource::EarPair));
+        }
+    }
+
+    // 4. Fallback 2b: bilateral mastoid pair (`bm_l_mastoid2` / `bm_r_mastoid2`).
+    if let (Some(l), Some(r), Some(hd), Some(nk)) = (inp.mastoid_l, inp.mastoid_r, inp.head, inp.neck) {
+        if let Some(dirs) = ortho_pair_basis(l, r, hd, nk, inp.fwd_hint) {
+            return Some((dirs, HeadBasisSource::MastoidPair));
+        }
+    }
+
+    // 5. Fallback 3: entity `Mat34V` (`ped + 0x40`) orthogonalized with `SKEL_Head - SKEL_Neck1`.
+    if let Some((r_right, r_fwd, r_up)) = inp.ped_axes {
+        let mut up = match (inp.head, inp.neck) {
+            (Some(hd), Some(nk)) => [hd[0] - nk[0], hd[1] - nk[1], hd[2] - nk[2]],
+            _ => r_up,
+        };
+        if !vec_norm(&mut up) {
+            up = r_up;
+            if !vec_norm(&mut up) {
+                return None;
+            }
+        }
+        let mut side = [-r_right[0], -r_right[1], -r_right[2]];
+        let ds = side[0] * up[0] + side[1] * up[1] + side[2] * up[2];
+        for i in 0..3 {
+            side[i] -= up[i] * ds;
+        }
+        if !vec_norm(&mut side) {
+            return None;
+        }
+        let mut fwd = [
+            side[1] * up[2] - side[2] * up[1],
+            side[2] * up[0] - side[0] * up[2],
+            side[0] * up[1] - side[1] * up[0],
+        ];
+        if !vec_norm(&mut fwd) {
+            return None;
+        }
+        let hint = inp.fwd_hint.unwrap_or(r_fwd);
+        if (hint[0] + hint[1] + hint[2]).is_finite()
+            && fwd[0] * hint[0] + fwd[1] * hint[1] + fwd[2] * hint[2] < 0.0
+        {
+            fwd = [-fwd[0], -fwd[1], -fwd[2]];
+        }
+        return Some(([side, up, fwd], HeadBasisSource::PedMatrix));
+    }
+
+    None
+}
+
 // --- Lock-free Per-Slot Published State (Jason = 0, Lucia = 1) -----------------------------------
 
 static SLOT_VAL_BITS: [[AtomicU32; NUM_FACE_CHANNELS]; 2] =
@@ -945,6 +1170,7 @@ mod runtime {
         missing: i32,
         partial_since_ms: u64,
         logged_skel: usize,
+        logged_basis: u8,
         last_fail_log_ms: u64,
         last_fail_code: u8,
     }
@@ -958,9 +1184,14 @@ mod runtime {
         missing: 0,
         partial_since_ms: 0,
         logged_skel: 0,
+        logged_basis: 0,
         last_fail_log_ms: 0,
         last_fail_code: 0,
     };
+
+    /// Per-protagonist cached `SKEL_Head`-local basis latched whenever eyeballs are present, so
+    /// head/eye swaps that temporarily or permanently omit `fb_l/r_eyeball` keep the exact head frame.
+    static mut HEAD_LOCAL_CACHE: [Option<[[f32; 3]; 3]>; 2] = [None, None];
 
     #[inline]
     fn valid_ptr(p: usize) -> bool {
@@ -971,43 +1202,6 @@ mod runtime {
     #[inline]
     fn rd<T: Copy>(addr: usize) -> Option<T> {
         crate::safe_mem::try_read::<T>(addr)
-    }
-
-    fn sqrt_f32(x: f32) -> f32 {
-        if x <= 0.0 || !x.is_finite() {
-            return 0.0;
-        }
-        let mut g = x * 0.5 + 0.5;
-        for _ in 0..7 {
-            g = 0.5 * (g + x / g);
-        }
-        g
-    }
-
-    fn vec_norm(v: &mut [f32; 3]) -> bool {
-        let l = sqrt_f32(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-        if !(l > 1e-6) || !l.is_finite() {
-            return false;
-        }
-        v[0] /= l;
-        v[1] /= l;
-        v[2] /= l;
-        true
-    }
-
-    #[inline]
-    fn qrot(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
-        let ux = q[1] * v[2] - q[2] * v[1];
-        let uy = q[2] * v[0] - q[0] * v[2];
-        let uz = q[0] * v[1] - q[1] * v[0];
-        let uux = q[1] * uz - q[2] * uy;
-        let uuy = q[2] * ux - q[0] * uz;
-        let uuz = q[0] * uy - q[1] * ux;
-        [
-            v[0] + 2.0 * (q[3] * ux + uux),
-            v[1] + 2.0 * (q[3] * uy + uuy),
-            v[2] + 2.0 * (q[3] * uz + uuz),
-        ]
     }
 
     fn sites_ok() -> Option<usize> {
@@ -1159,47 +1353,72 @@ mod runtime {
 
     /// Binds the 21 bone sliders into `out` using Modmee's `S_SKEL_WORLD_POS` + `S_SKEL_WORLD_ROT`
     /// bind-time parent-frame projection, preserving latched `pose_base` values from `live`.
+    /// Falls back cleanly to `SKEL_Head` rotation cache, ear/mastoid pairs, or entity `Mat34V`
+    /// whenever `fb_l_eyeball` / `fb_r_eyeball` are absent (custom heads or mid-stream swaps).
     fn bind_set(
         ped: usize,
+        slot: usize,
         vals: &[f32; NUM_FACE_CHANNELS],
         out: &mut FsSet,
         live: Option<&FsSet>,
-    ) -> Result<i32, u8> {
+    ) -> Result<(i32, HeadBasisSource), u8> {
         let base = sites_ok().ok_or(1u8)?;
         let (skel, buf, n0, count, slots) = open_skel(ped).ok_or(1u8)?;
         let remap = buf + (2 * (slots as usize) + 1) * 48;
 
-        let el = world_pos(base, skel, bone_idx(base, skel, TAG_FB_L_EYEBALL)).ok_or(2u8)?;
-        let er = world_pos(base, skel, bone_idx(base, skel, TAG_FB_R_EYEBALL)).ok_or(2u8)?;
-        let hd = world_pos(base, skel, bone_idx(base, skel, TAG_SKEL_HEAD)).ok_or(2u8)?;
-        let nk = world_pos(base, skel, bone_idx(base, skel, TAG_SKEL_NECK1)).ok_or(2u8)?;
+        let el = world_pos(base, skel, bone_idx(base, skel, TAG_FB_L_EYEBALL));
+        let er = world_pos(base, skel, bone_idx(base, skel, TAG_FB_R_EYEBALL));
+        let hd_idx = bone_idx(base, skel, TAG_SKEL_HEAD);
+        let hd = world_pos(base, skel, hd_idx);
+        let nk = world_pos(base, skel, bone_idx(base, skel, TAG_SKEL_NECK1));
+        let q_head = world_rot(base, skel, hd_idx);
 
-        let mut side = [el[0] - er[0], el[1] - er[1], el[2] - er[2]];
-        let mut up = [hd[0] - nk[0], hd[1] - nk[1], hd[2] - nk[2]];
-        if !vec_norm(&mut side) {
-            return Err(3);
+        let cached_head_local = if slot < 2 {
+            unsafe { (*core::ptr::addr_of!(HEAD_LOCAL_CACHE))[slot] }
+        } else {
+            None
+        };
+
+        let mut inp = HeadBasisInputs {
+            eye_l: el,
+            eye_r: er,
+            head: hd,
+            neck: nk,
+            head_rot: q_head,
+            cached_head_local,
+            ..HeadBasisInputs::default()
+        };
+
+        // Only query fallback bones/matrix when eyeballs are missing (zero extra overhead on vanilla!).
+        if el.is_none() || er.is_none() || hd.is_none() || nk.is_none() {
+            inp.ear_l = world_pos(base, skel, bone_idx(base, skel, TAG_EAR_L_CANAL));
+            inp.ear_r = world_pos(base, skel, bone_idx(base, skel, TAG_EAR_R_CANAL));
+            inp.mastoid_l = world_pos(base, skel, bone_idx(base, skel, TAG_BM_L_MASTOID2));
+            inp.mastoid_r = world_pos(base, skel, bone_idx(base, skel, TAG_BM_R_MASTOID2));
+            let ped_axes = rd::<[f32; 12]>(ped + 0x40).map(|m| {
+                ([m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]])
+            });
+            inp.ped_axes = ped_axes;
+            inp.fwd_hint = hd.and_then(|h| {
+                world_pos(base, skel, bone_idx(base, skel, TAG_TEETH_TOP))
+                    .or_else(|| world_pos(base, skel, bone_idx(base, skel, TAG_TEETH_BOT)))
+                    .or_else(|| world_pos(base, skel, bone_idx(base, skel, TAG_BM_THROAT2)))
+                    .map(|p| [p[0] - h[0], p[1] - h[1], p[2] - h[2]])
+                    .or_else(|| {
+                        world_pos(base, skel, bone_idx(base, skel, TAG_BM_OCC))
+                            .map(|occ| [h[0] - occ[0], h[1] - occ[1], h[2] - occ[2]])
+                    })
+            }).or_else(|| ped_axes.map(|(_, fwd, _)| fwd));
         }
-        let du = up[0] * side[0] + up[1] * side[1] + up[2] * side[2];
-        for i in 0..3 {
-            up[i] -= side[i] * du;
+
+        let (dirs, basis_src) = build_head_basis(&inp).ok_or(2u8)?;
+        if basis_src == HeadBasisSource::Eyeballs && slot < 2 {
+            if let Some(qh) = q_head {
+                if let Some(local) = cache_head_local_basis(qh, dirs) {
+                    unsafe { (*core::ptr::addr_of_mut!(HEAD_LOCAL_CACHE))[slot] = Some(local) };
+                }
+            }
         }
-        if !vec_norm(&mut up) {
-            return Err(3);
-        }
-        let mut fwd = [
-            side[1] * up[2] - side[2] * up[1],
-            side[2] * up[0] - side[0] * up[2],
-            side[0] * up[1] - side[1] * up[0],
-        ];
-        let em = [
-            (el[0] + er[0]) * 0.5 - hd[0],
-            (el[1] + er[1]) * 0.5 - hd[1],
-            (el[2] + er[2]) * 0.5 - hd[2],
-        ];
-        if fwd[0] * em[0] + fwd[1] * em[1] + fwd[2] * em[2] < 0.0 {
-            fwd = [-fwd[0], -fwd[1], -fwd[2]];
-        }
-        let dirs = [side, up, fwd];
 
         *out = FsSet::empty();
         out.skel = skel;
@@ -1329,7 +1548,7 @@ mod runtime {
         if out.n == 0 {
             return Err(4);
         }
-        Ok(missing)
+        Ok((missing, basis_src))
     }
 
     /// Game-thread tick: binds/rebinds the active protagonist AND up to 6 `FsXtra` companion /
@@ -1381,13 +1600,14 @@ mod runtime {
                     let sets = unsafe { &mut *core::ptr::addr_of_mut!(PLAYER_SETS) };
                     let target_i = if core::ptr::eq(live_ptr, &sets[0] as *const FsSet) { 1 } else { 0 };
                     let target = &mut sets[target_i];
-                    match bind_set(player_ped, &vals, target, live_ref) {
-                        Ok(missing) => {
+                    match bind_set(player_ped, player_slot, &vals, target, live_ref) {
+                        Ok((missing, basis_src)) => {
                             let partial_before = ps.partial_since_ms != 0
                                 && live_ref.is_some_and(|lv| lv.skel == target.skel && lv.slots == target.slots);
-                            if edited || !partial_before || missing <= ps.missing {
+                            if edited || skel_changed || !partial_before || missing <= ps.missing {
                                 let new_skel = target.skel;
                                 let new_n = target.n;
+                                let recovered = ps.last_fail_code != 0;
                                 PLAYER_LIVE.store(target as *mut FsSet, Ordering::Release);
                                 ps.last_ped = player_ped;
                                 ps.last_slot = player_slot;
@@ -1403,8 +1623,12 @@ mod runtime {
                                     ps.next_retry_ms = 0;
                                 }
                                 ps.last_fail_code = 0;
-                                if ps.logged_skel != new_skel {
+                                if ps.logged_skel != new_skel
+                                    || ps.logged_basis != basis_src as u8
+                                    || recovered
+                                {
                                     ps.logged_skel = new_skel;
+                                    ps.logged_basis = basis_src as u8;
                                     let active_bones = CHANNELS
                                         .iter()
                                         .enumerate()
@@ -1412,7 +1636,8 @@ mod runtime {
                                         .count();
                                     let who = if player_slot == 0 { "Jason" } else { "Lucia" };
                                     viper::log!(
-                                        "face_sculpt: bound {new_n} bone entries on {who} (skel={new_skel:#x}, active_bones={active_bones}, missing={missing}, hits={})",
+                                        "face_sculpt: bound {new_n} bone entries on {who} (skel={new_skel:#x}, basis={}, active_bones={active_bones}, missing={missing}, hits={})",
+                                        basis_src.label(),
                                         PLAYER_HITS.load(Ordering::Relaxed)
                                     );
                                 }
@@ -1501,8 +1726,8 @@ mod runtime {
             {
                 let target_i = if core::ptr::eq(live_ptr, &x.sets[0] as *const FsSet) { 1 } else { 0 };
                 let target = &mut x.sets[target_i];
-                match bind_set(eped, &vals, target, live_ref) {
-                    Ok(missing) => {
+                match bind_set(eped, eslot, &vals, target, live_ref) {
+                    Ok((missing, _basis_src)) => {
                         x.live.store(target as *mut FsSet, Ordering::Release);
                         x.bound_gen = gen;
                         x.missing = missing;
@@ -1697,5 +1922,77 @@ mod tests {
         assert_eq!(idx2, IDX_JAW_S);
         assert!((val2 - 0.06).abs() < 1e-5);
         assert_eq!(parse_persisted_key("face_sculpt_brow_height", 0.5), None);
+    }
+
+    #[test]
+    fn head_basis_falls_back_cleanly_when_eyeballs_are_missing() {
+        // Canonical ped facing +Y, left = -X, up = +Z.
+        let head = [0.0, 0.0, 1.60];
+        let neck = [0.0, 0.0, 1.48];
+        let eye_l = [-0.032, 0.09, 1.64];
+        let eye_r = [0.032, 0.09, 1.64];
+        let ear_l = [-0.075, 0.0, 1.62];
+        let ear_r = [0.075, 0.0, 1.62];
+        let teeth_fwd = [0.0, 0.08, -0.02];
+
+        // 1. Primary path with eyeballs present.
+        let primary = HeadBasisInputs {
+            eye_l: Some(eye_l),
+            eye_r: Some(eye_r),
+            head: Some(head),
+            neck: Some(neck),
+            ..HeadBasisInputs::default()
+        };
+        let (dirs_eye, src_eye) = build_head_basis(&primary).expect("primary eyeball basis");
+        assert_eq!(src_eye, HeadBasisSource::Eyeballs);
+        assert!((dirs_eye[0][0] - (-1.0)).abs() < 1e-5); // side = left (-X)
+        assert!((dirs_eye[1][2] - 1.0).abs() < 1e-5); // up = +Z
+        assert!((dirs_eye[2][1] - 1.0).abs() < 1e-5); // fwd = +Y
+
+        // 2. Cached SKEL_Head local basis recovers exact axes after eyeballs disappear even when head rotates 90 deg yaw!
+        let q_id = [0.0, 0.0, 0.0, 1.0];
+        let local = cache_head_local_basis(q_id, dirs_eye).expect("cache head local");
+        let s = core::f32::consts::FRAC_1_SQRT_2;
+        let q_yaw90 = [0.0, 0.0, s, s]; // +90 deg around Z: -X -> -Y, +Y -> -X, +Z -> +Z
+        let cached_inp = HeadBasisInputs {
+            head: Some(head),
+            neck: Some(neck),
+            head_rot: Some(q_yaw90),
+            cached_head_local: Some(local),
+            ..HeadBasisInputs::default()
+        };
+        let (dirs_cached, src_cached) = build_head_basis(&cached_inp).expect("cached head_rot fallback");
+        assert_eq!(src_cached, HeadBasisSource::CachedHeadRot);
+        assert!((dirs_cached[0][1] - (-1.0)).abs() < 1e-4);
+        assert!((dirs_cached[1][2] - 1.0).abs() < 1e-4);
+        assert!((dirs_cached[2][0] - (-1.0)).abs() < 1e-4);
+
+        // 3. Ear-pair fallback when eyeballs are missing and no cache exists yet (cold boot custom head).
+        let ear_inp = HeadBasisInputs {
+            head: Some(head),
+            neck: Some(neck),
+            ear_l: Some(ear_l),
+            ear_r: Some(ear_r),
+            fwd_hint: Some(teeth_fwd),
+            ..HeadBasisInputs::default()
+        };
+        let (dirs_ear, src_ear) = build_head_basis(&ear_inp).expect("ear pair fallback");
+        assert_eq!(src_ear, HeadBasisSource::EarPair);
+        assert!((dirs_ear[0][0] - (-1.0)).abs() < 1e-5);
+        assert!((dirs_ear[1][2] - 1.0).abs() < 1e-5);
+        assert!((dirs_ear[2][1] - 1.0).abs() < 1e-5);
+
+        // 4. Ped entity Mat34V fallback when even ear/mastoid bones are absent.
+        let ped_inp = HeadBasisInputs {
+            head: Some(head),
+            neck: Some(neck),
+            ped_axes: Some(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])),
+            ..HeadBasisInputs::default()
+        };
+        let (dirs_ped, src_ped) = build_head_basis(&ped_inp).expect("ped matrix fallback");
+        assert_eq!(src_ped, HeadBasisSource::PedMatrix);
+        assert!((dirs_ped[0][0] - (-1.0)).abs() < 1e-5);
+        assert!((dirs_ped[1][2] - 1.0).abs() < 1e-5);
+        assert!((dirs_ped[2][1] - 1.0).abs() < 1e-5);
     }
 }

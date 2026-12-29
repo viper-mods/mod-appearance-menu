@@ -2099,15 +2099,67 @@ fn merge_clothing_only<F: Fn(u32) -> bool>(current: &[Item], preset: &[Item], is
     out
 }
 
+/// Critical anatomical body-part kinds that must never be stripped into an empty slot during
+/// Body-Only merges or when GTA VI refuses a preset's replacement piece (e.g., an unindexed
+/// eyeball piece on relaunch would otherwise leave a character with missing eyes and break
+/// `face_sculpt` bone binding).
+pub(crate) const CRITICAL_BODY_KINDS: &[u32] = &[
+    0x378A_D10C, // Body parts / Head
+    0xEA24_B45E, // Body parts / Eyes / Eyeballs
+    0xF87B_A513, // Body parts / Eyes / Eye caps
+    0x96ED_AE5C, // Body parts / Teeth / Shape
+    0x3817_131D, // Body parts / Upper body
+    0x4492_5BFD, // Body parts / Lower body
+];
+
+/// Returns any critical anatomical pieces from `live_current` whose `kind_hash` is absent from
+/// `accepted`, so refusing or dropping a preset's eyeball/teeth/head piece never leaves a hollow slot.
+pub(crate) fn critical_body_fallbacks<K: Fn(u32) -> Option<u32>>(
+    live_current: &[Item],
+    accepted: &[Item],
+    kind_of: K,
+) -> Vec<Item> {
+    let mut covered: BTreeSet<u32> = accepted.iter().filter_map(|i| kind_of(i.hash)).collect();
+    let mut fallbacks = Vec::new();
+    for &item in live_current {
+        let Some(k) = kind_of(item.hash) else { continue };
+        if CRITICAL_BODY_KINDS.contains(&k)
+            && !covered.contains(&k)
+            && !accepted.iter().any(|existing| existing.hash == item.hash)
+        {
+            covered.insert(k);
+            fallbacks.push(item);
+        }
+    }
+    fallbacks
+}
+
 /// Merges `preset` (or a persisted body profile) onto `current` in Body-Only mode:
 /// - Keeps ALL wearable clothing/wardrobe/footwear/headwear/accessory items currently on the ped
 ///   (so the player can freely change clothes in the regular in-game wardrobe).
 /// - Replaces identity/body items (Body parts, Body shape morphs, Hair, all 10 body/genital hair
 ///   kinds, Face, Skin, Makeup, Marks, Piercings, Nails, Tattoos) with those from `preset`.
-fn merge_body_only<F: Fn(u32) -> bool>(current: &[Item], preset: &[Item], is_identity: F) -> Vec<Item> {
-    let mut out: Vec<Item> = current.iter().copied().filter(|i| !is_identity(i.hash)).collect();
-    for &item in preset {
-        if is_identity(item.hash) && !out.iter().any(|existing| existing.hash == item.hash) {
+/// - Preserves any critical anatomical body part (`Head`, `Eyeballs`, `Eye caps`, `Teeth`,
+///   `Upper body`, `Lower body`) from `current` if `preset` does not supply a recognized piece for
+///   that kind (preventing missing eyes/teeth when an unindexed preset piece is skipped at boot).
+fn merge_body_only<F: Fn(u32) -> bool, K: Fn(u32) -> Option<u32>>(
+    current: &[Item],
+    preset: &[Item],
+    is_identity: F,
+    kind_of: K,
+) -> Vec<Item> {
+    let preset_identity: Vec<Item> = preset.iter().copied().filter(|i| is_identity(i.hash)).collect();
+    let covered_kinds: BTreeSet<u32> = preset_identity.iter().filter_map(|i| kind_of(i.hash)).collect();
+    let mut out: Vec<Item> = current
+        .iter()
+        .copied()
+        .filter(|i| {
+            !is_identity(i.hash)
+                || kind_of(i.hash).is_some_and(|k| CRITICAL_BODY_KINDS.contains(&k) && !covered_kinds.contains(&k))
+        })
+        .collect();
+    for item in preset_identity {
+        if !out.iter().any(|existing| existing.hash == item.hash) {
             out.push(item);
         }
     }
@@ -4031,7 +4083,18 @@ impl Wardrobe {
         let asked = g.now_ms();
         let ready = match self.prepared.iter().position(|r| r.want == job.items) {
             Some(i) => self.prepared.remove(i),
-            None => fast::prepare(g, &job.items)?,
+            None => {
+                let live_now = g
+                    .ped_from_handle(job.who)
+                    .and_then(|ped| Outfit::of(g, &ped).ok())
+                    .map(|o| {
+                        let items = o.items(g);
+                        o.release(g);
+                        items
+                    })
+                    .unwrap_or_default();
+                fast::prepare_with_fallbacks(g, &job.items, &live_now, |h| self.piece_kind_of(h))?
+            }
         };
         let skipped = ready.want.len() - ready.items.len();
         if skipped > 0 {
@@ -4434,7 +4497,12 @@ impl Wardrobe {
     /// Applies only identity/body/morph/hair items from `preset` (or saved body profile) onto
     /// `current`, preserving all current wearable clothing, accessory, and earring/piercing items.
     fn merge_preset_body_only(&self, current: &[Item], preset: &[Item]) -> Vec<Item> {
-        merge_body_only(current, preset, |h| self.is_body_only_identity_hash(h))
+        merge_body_only(
+            current,
+            preset,
+            |h| self.is_body_only_identity_hash(h),
+            |h| self.piece_kind_of(h),
+        )
     }
 
     /// When CBBE / external body mod compatibility (`vi_body.dll` / CBBE / VISF) is active,
@@ -10960,15 +11028,94 @@ mod tests {
             Item { hash: OLD_PRESET_JACKET, variant: 9 },
         ];
 
-        let merged = merge_body_only(&current, &preset, is_identity);
+        let merged = merge_body_only(&current, &preset, is_identity, |_| None);
         let hashes: Vec<u32> = merged.iter().map(|i| i.hash).collect();
         assert_eq!(
             hashes,
             vec![CUR_WARDROBE_SHIRT, CUR_WARDROBE_PANTS, SAVED_MORPH, SAVED_GENITAL_HAIR, SAVED_BODY_HAIR]
         );
         // Idempotent on second merge.
-        let again = merge_body_only(&merged, &preset, is_identity);
+        let again = merge_body_only(&merged, &preset, is_identity, |_| None);
         assert_eq!(again, merged);
+    }
+
+    #[test]
+    fn merge_body_only_preserves_live_eyeballs_when_preset_eyeball_is_unindexed() {
+        const KIND_HEAD: u32 = 0x378A_D10C;
+        const KIND_EYEBALLS: u32 = 0xEA24_B45E;
+        const KIND_TEETH: u32 = 0x96ED_AE5C;
+        const KIND_SHIRT: u32 = 0x1111_2222;
+
+        const VANILLA_HEAD: u32 = 0xA001;
+        const VANILLA_EYEBALLS: u32 = 0xA002;
+        const VANILLA_TEETH: u32 = 0xA003;
+        const SHIRT: u32 = 0xB001;
+
+        const CUSTOM_HEAD_375: u32 = 0x346A_B2C2;
+        const UNINDEXED_EYEBALLS_1999: u32 = 0xFD49_88A1;
+        const PRESET_TEETH_8: u32 = 0x9A20_772D;
+
+        let kind_of = |h: u32| match h {
+            VANILLA_HEAD | CUSTOM_HEAD_375 => Some(KIND_HEAD),
+            VANILLA_EYEBALLS => Some(KIND_EYEBALLS),
+            VANILLA_TEETH | PRESET_TEETH_8 => Some(KIND_TEETH),
+            SHIRT => Some(KIND_SHIRT),
+            // Simulate FD4988A1 not yet in by_hash / live catalog at boot!
+            _ => None,
+        };
+        let is_identity = |h: u32| {
+            matches!(kind_of(h), Some(KIND_HEAD | KIND_EYEBALLS | KIND_TEETH))
+        };
+
+        let current = vec![
+            Item { hash: VANILLA_HEAD, variant: 0 },
+            Item { hash: VANILLA_EYEBALLS, variant: 0 },
+            Item { hash: VANILLA_TEETH, variant: 0 },
+            Item { hash: SHIRT, variant: 2 },
+        ];
+        let preset = vec![
+            Item { hash: CUSTOM_HEAD_375, variant: 0 },
+            Item { hash: UNINDEXED_EYEBALLS_1999, variant: 0 },
+            Item { hash: PRESET_TEETH_8, variant: 0 },
+        ];
+
+        let merged = merge_body_only(&current, &preset, is_identity, kind_of);
+        let hashes: Vec<u32> = merged.iter().map(|i| i.hash).collect();
+        assert!(hashes.contains(&SHIRT), "wearable shirt must be kept");
+        assert!(hashes.contains(&CUSTOM_HEAD_375), "custom head must be applied");
+        assert!(!hashes.contains(&VANILLA_HEAD), "vanilla head must be replaced by custom head");
+        assert!(hashes.contains(&PRESET_TEETH_8), "preset teeth must be applied");
+        assert!(!hashes.contains(&VANILLA_TEETH), "vanilla teeth must be replaced by preset teeth");
+        assert!(
+            hashes.contains(&VANILLA_EYEBALLS),
+            "vanilla eyeballs MUST be preserved when preset eyeballs are unindexed/missing"
+        );
+        // Idempotent on second merge (no restore loop!).
+        let again = merge_body_only(&merged, &preset, is_identity, kind_of);
+        assert_eq!(again, merged);
+    }
+
+    #[test]
+    fn critical_body_fallbacks_recovers_refused_eyeballs_without_duplicating_accepted_slots() {
+        const KIND_HEAD: u32 = 0x378A_D10C;
+        const KIND_EYEBALLS: u32 = 0xEA24_B45E;
+        const VANILLA_HEAD: u32 = 0xA001;
+        const VANILLA_EYEBALLS: u32 = 0xA002;
+        const CUSTOM_HEAD: u32 = 0x346A_B2C2;
+
+        let kind_of = |h: u32| match h {
+            VANILLA_HEAD | CUSTOM_HEAD => Some(KIND_HEAD),
+            VANILLA_EYEBALLS => Some(KIND_EYEBALLS),
+            _ => None,
+        };
+        let live_current = vec![
+            Item { hash: VANILLA_HEAD, variant: 0 },
+            Item { hash: VANILLA_EYEBALLS, variant: 0 },
+        ];
+        // Suppose GTA VI accepted CUSTOM_HEAD but refused the preset's eyeball piece.
+        let accepted = vec![Item { hash: CUSTOM_HEAD, variant: 0 }];
+        let fb = critical_body_fallbacks(&live_current, &accepted, kind_of);
+        assert_eq!(fb, vec![Item { hash: VANILLA_EYEBALLS, variant: 0 }]);
     }
 
     #[test]
