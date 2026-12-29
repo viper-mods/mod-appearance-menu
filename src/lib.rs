@@ -1380,6 +1380,7 @@ struct Wardrobe {
     fallback_watchdog: fallback_guard::FallbackWatchdog,
     watchdog_was_in_transition: bool,
     watchdog_post_transition_until_ms: u64,
+    watchdog_trunk_until_ms: u64,
     watchdog_no_player_since_ms: u64,
     watchdog_last_ext_gen: u32,
     watchdog_last_poll_ms: u64,
@@ -11130,6 +11131,10 @@ mod tests {
     fn preset_options_persistence_and_toml_resolution() {
         // Default Full when neither TOML nor file is set.
         assert_eq!(presets::resolve_preset_mode(None, None), (PresetMode::Full, false));
+        assert!(!presets::is_naked_fallback_only_mode(PresetMode::Full));
+        assert!(!presets::is_naked_fallback_only_mode(PresetMode::ClothingOnly));
+        assert!(presets::is_naked_fallback_only_mode(PresetMode::BodyOnly));
+        assert!(presets::is_naked_fallback_only_mode(PresetMode::Off));
         // TOML BodyOnly with no file -> BodyOnly.
         assert_eq!(
             presets::resolve_preset_mode(Some(PresetMode::BodyOnly), None),

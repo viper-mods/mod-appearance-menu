@@ -2171,9 +2171,10 @@ impl Wardrobe {
             self.watchdog_last_ext_gen = crate::fallback_guard::external_apply_gen();
             return;
         }
-        // In `PresetMode::Off`, never auto-apply presets or attach an unwanted anchor accessory,
-        // but still catch GTA VI's forced motel-exit `naked -> stock fallback outfit` swap.
-        let naked_fallback_only = !self.preset_mode.auto_apply();
+        // In `PresetMode::Off` and `PresetMode::BodyOnly`, clothes are 100% free (never revert
+        // clothed-to-clothed swaps from Wardrobe, car trunk, shops, or outfit wheel); only catch
+        // GTA VI's forced motel-exit `naked -> stock fallback outfit` swap.
+        let naked_fallback_only = is_naked_fallback_only_mode(self.preset_mode);
 
         let ext_gen = crate::fallback_guard::external_apply_gen();
         let ext_changed = ext_gen != self.watchdog_last_ext_gen;
@@ -2202,6 +2203,28 @@ impl Wardrobe {
             return;
         }
         let Some(current_items) = Self::snapshot_outfit_items(g, &me) else { return };
+
+        // Detect deliberate GTA VI car-trunk outfit changes (player on foot within 6 m of a
+        // vehicle whose trunk is open) even in `Full` / `Clothing Only` modes so `fallback_guard`
+        // adopts the new trunk outfit instead of reverting it!
+        if (ext_changed || ext_streaming_window) && is_near_open_trunk(g, &me) {
+            self.watchdog_trunk_until_ms = now.saturating_add(3_000);
+        }
+        if now <= self.watchdog_trunk_until_ms {
+            let mut wd = core::mem::take(&mut self.fallback_watchdog);
+            wd.note_deliberate_outfit_change(
+                slot,
+                model.hash(),
+                &current_items,
+                catalog_ready,
+                ext_gen,
+                |h| self.piece_kind_of(h),
+                |h| self.is_identity_hash(h),
+            );
+            self.fallback_watchdog = wd;
+            return;
+        }
+
         let keep_anchor = !naked_fallback_only && self.sliders.keep_anchor_accessory;
         let ext_outfit_mod = crate::fallback_guard::external_outfit_mod_active();
         let mut wd = core::mem::take(&mut self.fallback_watchdog);
@@ -2268,6 +2291,36 @@ impl Wardrobe {
             None => {}
         }
     }
+}
+
+/// Returns `true` when `fallback_guard` must leave all clothed-to-clothed outfit swaps untouched
+/// (only catching forced `naked -> multi-category stock fallback` swaps): both `PresetMode::Off`
+/// and `PresetMode::BodyOnly` keep player clothing 100% free for Wardrobe, car trunk, and shops.
+#[inline]
+pub(crate) const fn is_naked_fallback_only_mode(mode: PresetMode) -> bool {
+    matches!(mode, PresetMode::Off | PresetMode::BodyOnly)
+}
+
+/// Returns `true` if `me` is on foot within `6.0 m` of a vehicle whose trunk (`Door::Trunk`) is
+/// open — indicating a deliberate GTA VI car-trunk outfit change rather than a forced fallback.
+fn is_near_open_trunk(g: &Game<'_>, me: &viper::Ped<'_>) -> bool {
+    if me.vehicle().is_ok_and(|v| v.is_some()) {
+        return false;
+    }
+    let Ok(p) = me.position() else { return false };
+    const MAX_DIST_SQ: f32 = 36.0; // 6.0 m
+    for veh in g.vehicles() {
+        let Ok(vp) = veh.position() else { continue };
+        let dx = vp.x - p.x;
+        let dy = vp.y - p.y;
+        let dz = vp.z - p.z;
+        if dx * dx + dy * dy + dz * dz <= MAX_DIST_SQ
+            && veh.door_open_ratio(viper::Door::Trunk).is_ok_and(|r| r > 0.05)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Why a name can't be used, if it can't.

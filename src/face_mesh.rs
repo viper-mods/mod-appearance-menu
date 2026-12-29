@@ -161,6 +161,9 @@ pub fn filter_same_model_peds(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FmBlob {
     pub at: usize,
+    /// Owning RAGE9 `grcVertexBuffer*` / `sga::Buffer*` discovered via `CPedDrawHandler` walk
+    /// (`0` if discovered only via fallback memory scan).
+    pub sga_buf: usize,
     pub sig: u64,
     pub n: u32,
     pub axis_mode: u32,
@@ -168,6 +171,169 @@ pub struct FmBlob {
     pub step: [f32; 3],
     pub nrm_off: u32,
     pub nrm8: u64,
+}
+
+/// Which GPU vertex-buffer refresh layer delivered the edited head mesh to VRAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuRefreshPath {
+    #[default]
+    None,
+    LarpRefresh,
+    DirectFill0,
+    GbufPieces,
+    SgaMapWc,
+}
+
+impl GpuRefreshPath {
+    #[inline]
+    pub const fn delivered(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::LarpRefresh => "larp_refresh",
+            Self::DirectFill0 => "direct_fill0",
+            Self::GbufPieces => "gbuf_pieces",
+            Self::SgaMapWc => "sga_map_wc",
+        }
+    }
+}
+
+/// Stock first 5 bytes of GTA VI 1.0.2.1 `gbuf_create_resource` (`0x0006_DC20`:
+/// `push r15; push r14; push rsi`). Runtimes that intercept streamed GPU pieces detour this site.
+pub const GBUF_CREATE_STOCK_PROLOGUE: [u8; 5] = [0x41, 0x57, 0x41, 0x56, 0x56];
+
+/// Returns `true` if the runtime detoured `gbuf_create_resource` (`0x0006_DC20`).
+#[inline]
+pub fn is_pieces_prologue_hooked(prologue: &[u8; 5]) -> bool {
+    *prologue != GBUF_CREATE_STOCK_PROLOGUE
+}
+
+/// Returns `true` if `[cpu_ptr, cpu_ptr + len)` lies inside the RAGE9 write-combined window.
+#[inline]
+pub fn is_in_wc_window(cpu_ptr: usize, len: u64, win_a: u64, win_size: u64) -> bool {
+    if win_a == 0 || win_size == 0 || len == 0 {
+        return false;
+    }
+    let addr = cpu_ptr as u64;
+    let Some(win_end) = win_a.checked_add(win_size) else {
+        return false;
+    };
+    addr >= win_a && addr < win_end
+}
+
+/// Whether `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` is safe for this `sga::Buffer`:
+/// only `ID3D12Resource`-backed (`d3d_res != 0`) or WC-window buffers.
+#[inline]
+pub fn should_use_sga_map_lock(
+    d3d_res: usize,
+    cpu_ptr: usize,
+    len: u64,
+    win_a: u64,
+    win_size: u64,
+) -> bool {
+    d3d_res != 0 || is_in_wc_window(cpu_ptr, len, win_a, win_size)
+}
+
+/// Builds the 56-byte (`[u32; 14]`) `D3D12_RESOURCE_DESC` matching GTA VI 1.0.2.1's
+/// `grcVertexBuffer::Place` (`0x144EC5A70`) and `sgaBuffer::Place` (`0x144EC5BB0`).
+pub fn build_placed_resource_desc(total_bytes: u64, bind: u16) -> [u32; 14] {
+    let width = if (bind & 3) != 0 {
+        (total_bytes.saturating_add(15)) & !15
+    } else {
+        total_bytes
+    };
+    let mut d = [0u32; 14];
+    d[0] = 1; // D3D12_RESOURCE_DIMENSION_BUFFER
+    d[4] = width as u32;
+    d[5] = (width >> 32) as u32;
+    d[6] = 1; // Height = 1
+    d[7] = 0x0001_0001; // DepthOrArraySize = 1, MipLevels = 1
+    d[8] = 0; // DXGI_FORMAT_UNKNOWN
+    d[9] = 1; // SampleDesc.Count = 1
+    d[10] = 0; // SampleDesc.Quality = 0
+    d[11] = 1; // D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+    d[12] = 0; // Flags = NONE
+    d[13] = 0;
+    d
+}
+
+/// Builds the 64-byte (`[u32; 16]`) `D3D12_SHADER_RESOURCE_VIEW_DESC_X` matching GTA VI 1.0.2.1's
+/// `grcVertexBuffer::Place` (`0x144EC5A70`) and `sgaBuffer::Place` (`0x144EC5BB0`), placing
+/// `gpu_va` at byte offset `+0x28` (`words[10..12]`).
+pub fn build_placed_srv_desc_x(
+    elem_count: u32,
+    stride: u32,
+    bind: u16,
+    tf: u16,
+    byte_offset: u32,
+    gpu_va: u64,
+) -> [u32; 16] {
+    let total_bytes = (elem_count as u64).saturating_mul(stride as u64);
+    let kind = tf & 0x1F80;
+    let has_off = (tf & 0x2040) != 0;
+
+    let mut d = [0u32; 16];
+    d[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+    d[2] = 0x1688; // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+
+    if (bind & 1) != 0 {
+        let first_elem = if has_off { (byte_offset >> 2) as u64 } else { 0 };
+        d[0] = 0x27; // DXGI_FORMAT_R32_TYPELESS
+        d[4] = first_elem as u32;
+        d[5] = (first_elem >> 32) as u32;
+        d[6] = (total_bytes >> 2) as u32;
+        d[7] = 0;
+        d[8] = 1; // D3D12_BUFFER_SRV_FLAG_RAW
+    } else if kind == 0x1380 {
+        let first_elem = if has_off && stride != 0 {
+            (byte_offset / stride) as u64
+        } else {
+            0
+        };
+        d[0] = 0x27; // DXGI_FORMAT_R32_TYPELESS
+        d[4] = first_elem as u32;
+        d[5] = (first_elem >> 32) as u32;
+        d[6] = elem_count;
+        d[7] = 0;
+        d[8] = 1; // D3D12_BUFFER_SRV_FLAG_RAW
+    } else if kind == 0x1680 {
+        let first_elem = if has_off && stride != 0 {
+            (byte_offset / stride) as u64
+        } else {
+            0
+        };
+        d[0] = 0; // DXGI_FORMAT_UNKNOWN
+        d[4] = first_elem as u32;
+        d[5] = (first_elem >> 32) as u32;
+        d[6] = elem_count;
+        d[7] = stride;
+        d[8] = 0;
+    } else {
+        let fmt_code = ((tf >> 7) & 0x3F) as u32;
+        let fmt = if (tf & 0x1F00) == 0x1600 || fmt_code == 0x2D {
+            0
+        } else {
+            fmt_code
+        };
+        let first_elem = if has_off && stride != 0 {
+            (byte_offset / stride) as u64
+        } else {
+            0
+        };
+        d[0] = fmt;
+        d[4] = first_elem as u32;
+        d[5] = (first_elem >> 32) as u32;
+        d[6] = elem_count;
+        d[7] = 0;
+        d[8] = 0;
+    }
+
+    d[10] = gpu_va as u32;
+    d[11] = (gpu_va >> 32) as u32;
+    d
 }
 
 /// Face landmarks derived from a decoded head mesh (model meters: X side, -Y forward, +Z up).
@@ -259,7 +425,7 @@ pub fn fm_parse_header(at: usize, hdr: &[u8; 0x80], nrm8: u64) -> Option<FmBlob>
         hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
     ]);
     let nrm_off = (u32_le(hdr, 8) >> 8).wrapping_mul(2);
-    Some(FmBlob { at, sig, n, axis_mode, base, step, nrm_off, nrm8 })
+    Some(FmBlob { at, sga_buf: 0, sig, n, axis_mode, base, step, nrm_off, nrm8 })
 }
 
 /// Unpacks one 64-bit quantized `0x4042` vertex word into `(a: 24-bit, b: 24-bit, c: 16-bit)`.
@@ -972,6 +1138,8 @@ mod runtime {
         direct_retry_ms: u64,
         direct_fn: usize,
         direct_note_fn: usize,
+        pieces_faulted: bool,
+        map_faulted: bool,
         logged_mode: bool,
     }
 
@@ -985,9 +1153,226 @@ mod runtime {
                 direct_retry_ms: 0,
                 direct_fn: 0,
                 direct_note_fn: 0,
+                pieces_faulted: false,
+                map_faulted: false,
                 logged_mode: false,
             }
         }
+    }
+
+    const GBUF_CREATE_RESOURCE_RVA: usize = 0x0006_DC20;
+    const SGA_DEVICE_CREATE_PLACED_SRV_RVA: usize = 0x04EC_C800;
+    const SGA_IMAGE_MAP_RVA: usize = 0x0512_1690;
+    const SGA_IMAGE_UNMAP_RVA: usize = 0x04E8_ABE0;
+    const SGA_BUF_BYTE_OFFSET: usize = 0x14;
+    const SGA_MAP_WRITE: u8 = 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SgaBufferInitData {
+        src_data: *const u8,
+        src_size: usize,
+        existing_ptr: usize,
+        existing_size: usize,
+        pad: u64,
+    }
+
+    impl SgaBufferInitData {
+        const fn for_existing(existing_ptr: usize, existing_size: usize) -> Self {
+            Self {
+                src_data: core::ptr::null(),
+                src_size: 0,
+                existing_ptr,
+                existing_size,
+                pad: 0,
+            }
+        }
+    }
+
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct SgaMapContext {
+        mapped_ptr: *mut u8,
+        row_pitch: u32,
+        slice_pitch: u32,
+        d3d12_resource: *mut u8,
+        mapped_size: u32,
+        pad_1c: u32,
+        written_begin: u64,
+        written_end: u64,
+        resource: usize,
+        subresource: u32,
+        map_flags: u8,
+        pad_3d: [u8; 3],
+    }
+
+    impl SgaMapContext {
+        const fn for_write(resource: usize) -> Self {
+            Self {
+                mapped_ptr: core::ptr::null_mut(),
+                row_pitch: 0,
+                slice_pitch: 0,
+                d3d12_resource: core::ptr::null_mut(),
+                mapped_size: 0,
+                pad_1c: 0,
+                written_begin: 0,
+                written_end: 0,
+                resource,
+                subresource: 0,
+                map_flags: SGA_MAP_WRITE,
+                pad_3d: [0; 3],
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct CallGbufPiecesArg {
+        gbuf_create_addr: usize,
+        create_srv_addr: usize,
+        sga_buf: usize,
+        init: SgaBufferInitData,
+        elem_count: u32,
+        stride: u32,
+        bind: u16,
+        tf: u16,
+        byte_offset: u32,
+        total_bytes: u64,
+        srv_handle: u64,
+        out_new_gpu: u64,
+    }
+
+    extern "win64" fn thunk_gbuf_pieces(p: *mut c_void) -> u32 {
+        use viper_rt::layout::game::native_mesh as nm;
+        unsafe {
+            let a = &mut *(p as *mut CallGbufPiecesArg);
+            let gbuf_create: unsafe extern "C" fn(usize, *const SgaBufferInitData) -> u8 =
+                core::mem::transmute(a.gbuf_create_addr);
+            let ok = gbuf_create(a.sga_buf, &a.init) != 0;
+            let new_gpu = core::ptr::read_unaligned((a.sga_buf + nm::SGA_BUF_GPU_ADDR) as *const u64);
+            a.out_new_gpu = new_gpu;
+            if ok && new_gpu != 0 {
+                if a.srv_handle != 0 {
+                    let res_desc = build_placed_resource_desc(a.total_bytes, a.bind);
+                    let srv_desc = build_placed_srv_desc_x(
+                        a.elem_count,
+                        a.stride,
+                        a.bind,
+                        a.tf,
+                        a.byte_offset,
+                        new_gpu,
+                    );
+                    let create_placed_srv: unsafe extern "C" fn(
+                        *const [u32; 14],
+                        *const [u32; 16],
+                        u64,
+                    ) = core::mem::transmute(a.create_srv_addr);
+                    create_placed_srv(&res_desc, &srv_desc, a.srv_handle);
+                }
+                1
+            } else {
+                0
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct CallSgaMapArg {
+        map_addr: usize,
+        unmap_addr: usize,
+        sga_buf: usize,
+        cpu_ptr: usize,
+        total_bytes: usize,
+    }
+
+    extern "win64" fn thunk_sga_map_unlock(p: *mut c_void) -> u32 {
+        unsafe {
+            let a = &mut *(p as *mut CallSgaMapArg);
+            let sga_map: unsafe extern "C" fn(*mut SgaMapContext) -> bool =
+                core::mem::transmute(a.map_addr);
+            let sga_unmap: unsafe extern "C" fn(*mut SgaMapContext) =
+                core::mem::transmute(a.unmap_addr);
+            let mut ctx = SgaMapContext::for_write(a.sga_buf);
+            if sga_map(&mut ctx) {
+                let mapped = ctx.mapped_ptr as usize;
+                let copy_len = if ctx.mapped_size > 0 {
+                    a.total_bytes.min(ctx.mapped_size as usize)
+                } else {
+                    a.total_bytes
+                };
+                if copy_len > 0 {
+                    if mapped != 0
+                        && mapped != a.cpu_ptr
+                        && mapped >= 0x1_0000
+                        && mapped < 0x0000_7FFF_FFFF_FFFF
+                        && a.cpu_ptr >= 0x1_0000
+                        && a.cpu_ptr < 0x0000_7FFF_FFFF_FFFF
+                    {
+                        core::ptr::copy_nonoverlapping(
+                            a.cpu_ptr as *const u8,
+                            mapped as *mut u8,
+                            copy_len,
+                        );
+                    }
+                    ctx.written_begin = 0;
+                    ctx.written_end = copy_len as u64;
+                }
+                ctx.resource = a.sga_buf;
+                ctx.map_flags = SGA_MAP_WRITE;
+                sga_unmap(&mut ctx);
+                1
+            } else {
+                0
+            }
+        }
+    }
+
+    fn find_larp_refresh_exports() -> Option<(usize, usize)> {
+        let host = host_image_base();
+        if host >= 0x1_0000 && host < 0x0000_7FFF_FFFF_FFFF {
+            let rf = unsafe { win32::find_export(host as *const u8, "larp_refresh") }.map(|p| p as usize);
+            let vf = unsafe { win32::find_export(host as *const u8, "larp_refresh_version") }.map(|p| p as usize);
+            if let (Some(r), Some(v)) = (rf, vf) {
+                return Some((r, v));
+            }
+        }
+        // Fallback: scan PEB `InLoadOrderModuleList` in case `larp_refresh` lives in a helper DLL.
+        let peb: usize;
+        unsafe {
+            core::arch::asm!(
+                "mov {}, gs:[0x60]",
+                out(reg) peb,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+        let ldr = safe_read_u64(peb.checked_add(0x18)?)? as usize;
+        let head = ldr.checked_add(0x10)?;
+        let mut cur = safe_read_u64(head)? as usize;
+        for _ in 0..512 {
+            if cur == head || cur < 0x1_0000 || cur >= 0x0000_7FFF_FFFF_FFFF {
+                break;
+            }
+            let dll_base = safe_read_u64(cur + 0x30).unwrap_or(0) as usize;
+            if dll_base >= 0x1_0000 && dll_base < 0x0000_7FFF_FFFF_FFFF && dll_base != host {
+                let rf = unsafe { win32::find_export(dll_base as *const u8, "larp_refresh") }.map(|p| p as usize);
+                let vf = unsafe { win32::find_export(dll_base as *const u8, "larp_refresh_version") }.map(|p| p as usize);
+                if let (Some(r), Some(v)) = (rf, vf) {
+                    return Some((r, v));
+                }
+            }
+            cur = safe_read_u64(cur).unwrap_or(0) as usize;
+        }
+        None
+    }
+
+    fn runtime_has_pieces(base: usize) -> bool {
+        if base < 0x1_0000 {
+            return false;
+        }
+        let mut prologue = [0u8; 5];
+        if !safe_read(base + GBUF_CREATE_RESOURCE_RVA, &mut prologue) {
+            return false;
+        }
+        is_pieces_prologue_hooked(&prologue)
     }
 
     fn local_host_region(addr: usize, len: usize, want_code: bool) -> bool {
@@ -1195,92 +1580,213 @@ mod runtime {
         true
     }
 
-    /// Attempts GPU refresh for `[mem, mem + len)`. Returns `1` delivered, `0` unavailable, `-1` fault.
-    fn gpu_refresh(rs: &mut RefreshState, now_ms: u64, mem: usize, len: usize) -> i32 {
-        if rs.faulted || mem == 0 || len == 0 || len > (256 << 20) || mem.checked_add(len).is_none() {
-            return 0;
+    /// Unified 4-layer RAGE9 `sga::Buffer` GPU refresh for `[mem, mem + len)`:
+    /// 1. Layer 1: host or PEB-DLL `larp_refresh` + `larp_refresh_version == 1`.
+    /// 2. Layer 2: `0x009B_1CC0` direct renderer callback (`vertexCopy` / `splitCopy`, `d3d_res == 0`).
+    /// 3. Layer 3: streamed-pieces re-registration via `gbuf_create_resource` (`0x0006_DC20`) +
+    ///    `sgaDevice_CreatePlacedSRV` (`0x04EC_C800`) on Vodka/BBC runtimes without `larp_refresh`.
+    /// 4. Layer 4: `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` write-lock on `d3d_res != 0` or WC-window VBs.
+    fn gpu_refresh(
+        rs: &mut RefreshState,
+        now_ms: u64,
+        sga_buf: usize,
+        mem: usize,
+        len: usize,
+    ) -> GpuRefreshPath {
+        use viper_rt::layout::game::native_mesh as nm;
+        if mem == 0 || len == 0 || len > (256 << 20) || mem.checked_add(len).is_none() {
+            return GpuRefreshPath::None;
         }
-        // Path 1: host executable `larp_refresh` + `larp_refresh_version` (preferred).
-        if !rs.api_checked {
-            rs.api_checked = true;
-            let host = host_image_base();
-            if host != 0 {
-                let fn_ref =
-                    unsafe { win32::find_export(host as *const u8, "larp_refresh") }.map(|p| p as usize);
-                let fn_ver =
-                    unsafe { win32::find_export(host as *const u8, "larp_refresh_version") }.map(|p| p as usize);
-                if let (Some(rf), Some(vf)) = (fn_ref, fn_ver) {
+        let d3d_res = if plain_ptr(sga_buf) {
+            safe_read_u64(sga_buf + nm::SGA_BUF_D3D_RES).unwrap_or(0) as usize
+        } else {
+            0
+        };
+
+        // Layer 1: host or PEB-loaded DLL `larp_refresh` + `larp_refresh_version == 1`.
+        if !rs.faulted {
+            if !rs.api_checked {
+                rs.api_checked = true;
+                if let Some((rf, vf)) = find_larp_refresh_exports() {
                     let mut arg = CallApiVersionArg { func: vf };
                     match call_guarded(thunk_api_version, &mut arg as *mut _ as *mut c_void) {
                         Some(1) => {
                             rs.api_fn = rf;
                             if !rs.logged_mode {
                                 rs.logged_mode = true;
-                                viper::log!("face_mesh: GPU vertex refresh ready via Path 1 (larp_refresh v1)");
+                                viper::log!(
+                                    "face_mesh: GPU vertex refresh ready via Path 1 (larp_refresh v1 at {rf:#x})"
+                                );
                             }
                         }
                         Some(_) => {}
                         None => {
                             rs.faulted = true;
-                            viper::log!("face_mesh: larp_refresh_version faulted — disabling GPU refresh permanently");
-                            return -1;
+                            viper::log!(
+                                "face_mesh: larp_refresh_version faulted — disabling Path 1/2"
+                            );
+                        }
+                    }
+                }
+            }
+            if rs.api_fn != 0 {
+                let mut arg = CallApiRefreshArg { func: rs.api_fn, mem, len };
+                match call_guarded(thunk_api_refresh, &mut arg as *mut _ as *mut c_void) {
+                    Some(v) if v != 0 => return GpuRefreshPath::LarpRefresh,
+                    Some(_) => {}
+                    None => {
+                        rs.faulted = true;
+                        rs.api_fn = 0;
+                        viper::log!("face_mesh: larp_refresh faulted — disabling Path 1/2");
+                    }
+                }
+            }
+
+            // Layer 2: read-only introspection of `0x009B_1CC0` renderer callback (`d3d_res == 0`).
+            if !rs.faulted && d3d_res == 0 && probe_direct_renderer(rs, now_ms) {
+                let base = hooks::game_base();
+                if let (Some(cpu), Some(size), Some(gpu)) = (
+                    safe_read_u64(base + ML_RVA_WIN_A),
+                    safe_read_u64(base + ML_RVA_WIN_SIZE),
+                    safe_read_u64(base + ML_RVA_WIN_B),
+                ) {
+                    if cpu != 0 && size != 0 && gpu != 0 {
+                        let mut arg = CallDirectArg {
+                            note_fn: rs.direct_note_fn,
+                            filled_fn: rs.direct_fn,
+                            win: MlWindows { cpu, size, gpu },
+                            mem,
+                            len,
+                        };
+                        match call_guarded(thunk_direct_refresh, &mut arg as *mut _ as *mut c_void) {
+                            Some(_) => return GpuRefreshPath::DirectFill0,
+                            None => {
+                                rs.faulted = true;
+                                rs.direct_state = -2;
+                                rs.direct_fn = 0;
+                                rs.direct_note_fn = 0;
+                                viper::log!(
+                                    "face_mesh: direct renderer GPU refresh faulted — falling back to RAGE9 SGA layers"
+                                );
+                            }
                         }
                     }
                 }
             }
         }
-        if rs.api_fn != 0 {
-            let mut arg = CallApiRefreshArg { func: rs.api_fn, mem, len };
-            return match call_guarded(thunk_api_refresh, &mut arg as *mut _ as *mut c_void) {
-                Some(v) => if v != 0 { 1 } else { 0 },
-                None => {
-                    rs.faulted = true;
-                    rs.api_fn = 0;
-                    viper::log!("face_mesh: larp_refresh faulted — disabling GPU refresh permanently");
-                    -1
-                }
-            };
-        }
 
-        // Path 2: read-only introspection of `0x009B_1CC0` renderer callback.
-        if !probe_direct_renderer(rs, now_ms) {
-            return 0;
+        // Layers 3 & 4 require the owning `sga::Buffer*` (`grcVertexBuffer*`).
+        if !plain_ptr(sga_buf) {
+            return GpuRefreshPath::None;
         }
         let base = hooks::game_base();
-        let (Some(cpu), Some(size), Some(gpu)) = (
-            safe_read_u64(base + ML_RVA_WIN_A),
-            safe_read_u64(base + ML_RVA_WIN_SIZE),
-            safe_read_u64(base + ML_RVA_WIN_B),
-        ) else {
-            return 0;
-        };
-        if cpu == 0 || size == 0 || gpu == 0 {
-            return 0;
+        if base < 0x1_0000 {
+            return GpuRefreshPath::None;
         }
-        let mut arg = CallDirectArg {
-            note_fn: rs.direct_note_fn,
-            filled_fn: rs.direct_fn,
-            win: MlWindows { cpu, size, gpu },
-            mem,
-            len,
+        let Some(elem_count) = safe_read_u32(sga_buf + nm::SGA_BUF_ELEM_COUNT) else {
+            return GpuRefreshPath::None;
         };
-        match call_guarded(thunk_direct_refresh, &mut arg as *mut _ as *mut c_void) {
-            Some(_) => 1,
-            None => {
-                rs.faulted = true;
-                rs.direct_state = -2;
-                rs.direct_fn = 0;
-                rs.direct_note_fn = 0;
-                viper::log!("face_mesh: direct renderer GPU refresh faulted — disabling permanently");
-                -1
+        let Some(raw_stride) = safe_read_u16(sga_buf + nm::SGA_BUF_STRIDE) else {
+            return GpuRefreshPath::None;
+        };
+        let stride = (raw_stride & 0x0FFF) as u32;
+        let eff_stride = if stride == 0 { 4 } else { stride };
+        let bind = safe_read_u16(sga_buf + nm::SGA_BUF_FLAGS).unwrap_or(0);
+        let tf = safe_read_u16(sga_buf + nm::SGA_BUF_TYPE_FMT).unwrap_or(0);
+        let byte_offset = safe_read_u32(sga_buf + SGA_BUF_BYTE_OFFSET).unwrap_or(0);
+        let cpu_ptr = safe_read_u64(sga_buf + nm::SGA_BUF_CPU_PTR).unwrap_or(0) as usize;
+        let view = safe_read_u64(sga_buf + nm::SGA_BUF_VIEW).unwrap_or(0) as usize;
+        let old_gpu = safe_read_u64(sga_buf + nm::SGA_BUF_GPU_ADDR).unwrap_or(0);
+        let total_bytes = (elem_count as u64).saturating_mul(eff_stride as u64);
+        if cpu_ptr < 0x1_0000 || total_bytes == 0 || total_bytes > (256 << 20) {
+            return GpuRefreshPath::None;
+        }
+
+        // Layer 3: Streamed-pieces re-registration (`gbuf_create_resource` 0x0006_DC20 +
+        // `sgaDevice_CreatePlacedSRV` 0x04EC_C800) for Vodka / Vodka-BBC runtimes!
+        if !rs.pieces_faulted
+            && runtime_has_pieces(base)
+            && d3d_res == 0
+            && (bind & 4) == 0
+            && plain_ptr(view)
+        {
+            let srv_handle = safe_read_u64(view + nm::SGA_VIEW_SRV_DESC).unwrap_or(0);
+            if srv_handle != 0 {
+                let mut arg = CallGbufPiecesArg {
+                    gbuf_create_addr: base + GBUF_CREATE_RESOURCE_RVA,
+                    create_srv_addr: base + SGA_DEVICE_CREATE_PLACED_SRV_RVA,
+                    sga_buf,
+                    init: SgaBufferInitData::for_existing(cpu_ptr, total_bytes as usize),
+                    elem_count,
+                    stride: eff_stride,
+                    bind,
+                    tf,
+                    byte_offset,
+                    total_bytes,
+                    srv_handle,
+                    out_new_gpu: old_gpu,
+                };
+                match call_guarded(thunk_gbuf_pieces, &mut arg as *mut _ as *mut c_void) {
+                    Some(v) if v != 0 => {
+                        if !rs.logged_mode {
+                            rs.logged_mode = true;
+                            viper::log!(
+                                "face_mesh: GPU vertex refresh ready via Path 3 (gbuf_pieces 0x0006DC20 + CreatePlacedSRV, gpu={old_gpu:#x}->{:#x}, len={total_bytes})",
+                                arg.out_new_gpu
+                            );
+                        }
+                        return GpuRefreshPath::GbufPieces;
+                    }
+                    Some(_) => {}
+                    None => {
+                        rs.pieces_faulted = true;
+                        viper::log!(
+                            "face_mesh: Path 3 gbuf_create_resource faulted on sga_buf={sga_buf:#x} — disabling"
+                        );
+                    }
+                }
             }
         }
+
+        // Layer 4: WC-heap / `ID3D12Resource` write-lock flush (`SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP`).
+        let win_a = safe_read_u64(base + ML_RVA_WIN_A).unwrap_or(0);
+        let win_size = safe_read_u64(base + ML_RVA_WIN_SIZE).unwrap_or(0);
+        if !rs.map_faulted && should_use_sga_map_lock(d3d_res, cpu_ptr, total_bytes, win_a, win_size) {
+            let mut arg = CallSgaMapArg {
+                map_addr: base + SGA_IMAGE_MAP_RVA,
+                unmap_addr: base + SGA_IMAGE_UNMAP_RVA,
+                sga_buf,
+                cpu_ptr,
+                total_bytes: total_bytes as usize,
+            };
+            match call_guarded(thunk_sga_map_unlock, &mut arg as *mut _ as *mut c_void) {
+                Some(v) if v != 0 => {
+                    if !rs.logged_mode {
+                        rs.logged_mode = true;
+                        viper::log!(
+                            "face_mesh: GPU vertex refresh ready via Path 4 (SGA_IMAGE_MAP/UNMAP, d3d={d3d_res:#x}, len={total_bytes})"
+                        );
+                    }
+                    return GpuRefreshPath::SgaMapWc;
+                }
+                Some(_) => {}
+                None => {
+                    rs.map_faulted = true;
+                    viper::log!(
+                        "face_mesh: Path 4 SGA_IMAGE_MAP faulted on sga_buf={sga_buf:#x} — disabling"
+                    );
+                }
+            }
+        }
+
+        GpuRefreshPath::None
     }
 
     // --- Head Blob State & Time-Sliced 64 KiB Scanner --------------------------------------------
 
     struct FmHead {
         at: usize,
+        sga_buf: usize,
         sig: u64,
         n: u32,
         axis_mode: u32,
@@ -1300,6 +1806,7 @@ mod runtime {
         const fn empty() -> Self {
             Self {
                 at: 0,
+                sga_buf: 0,
                 sig: 0,
                 n: 0,
                 axis_mode: 0,
@@ -1432,7 +1939,11 @@ mod runtime {
 
     /// Registers a directly discovered `FmBlob` in `mgr.blobs` (no full address-space scan needed!).
     fn register_blob(mgr: &mut MeshMgr, blob: FmBlob) {
-        if !mgr.blobs.iter().any(|b| b.at == blob.at) {
+        if let Some(existing) = mgr.blobs.iter_mut().find(|b| b.at == blob.at) {
+            if blob.sga_buf != 0 {
+                existing.sga_buf = blob.sga_buf;
+            }
+        } else {
             mgr.blobs.push(blob);
         }
     }
@@ -1556,6 +2067,7 @@ mod runtime {
     /// `0x4042` Pass-2 candidates (`1,500..=35,000` verts) for Mandy/Vicki/NPC head matching!
     fn probe_vb_cpu_for_head(
         mgr: &mut MeshMgr,
+        vb: usize,
         vb_cpu: usize,
         candidates: &mut Vec<FmBlob>,
         diag: &mut WalkDiag,
@@ -1584,9 +2096,10 @@ mod runtime {
             if !safe_read(at, &mut hdr) {
                 continue;
             }
-            let Some(blob) = fm_parse_live(at, &hdr) else {
+            let Some(mut blob) = fm_parse_live(at, &hdr) else {
                 continue;
             };
+            blob.sga_buf = vb;
             diag.blobs_4042 += 1;
             if sig == FM_SIG_L0 {
                 register_blob(mgr, blob);
@@ -1666,7 +2179,7 @@ mod runtime {
                             if plain_ptr(vb) && seen_vbs.insert(vb) {
                                 diag.vbs += 1;
                                 if let Some(vb_cpu) = safe_read_u64(vb + nm::VB_GPU_ADDR).map(|v| v as usize) {
-                                    if let Some(story_at) = probe_vb_cpu_for_head(mgr, vb_cpu, &mut generic_cands, &mut diag) {
+                                    if let Some(story_at) = probe_vb_cpu_for_head(mgr, vb, vb_cpu, &mut generic_cands, &mut diag) {
                                         return (story_at, diag);
                                     }
                                 }
@@ -1681,7 +2194,10 @@ mod runtime {
         // Pick the highest-vertex `0x4042` blob belonging to this ped that passes human head geometry!
         generic_cands.sort_by(|x, y| y.n.cmp(&x.n));
         for blob in generic_cands {
-            if mgr.blobs.iter().any(|b| b.at == blob.at) {
+            if let Some(existing) = mgr.blobs.iter_mut().find(|b| b.at == blob.at) {
+                if blob.sga_buf != 0 {
+                    existing.sga_buf = blob.sga_buf;
+                }
                 return (blob.at, diag);
             }
             let bytes = (blob.n as usize) * 8;
@@ -1817,13 +2333,15 @@ mod runtime {
         let is_story = blob.sig == FM_SIG_L0;
         let who = if slot == 0 { "Jason" } else { "Lucia" };
         viper::log!(
-            "face_mesh: bound {who}'s LOD0 head at {:#x} (verts={}, sig={:#018x}, story={is_story})",
+            "face_mesh: bound {who}'s LOD0 head at {:#x} (sga_buf={:#x}, verts={}, sig={:#018x}, story={is_story})",
             blob.at,
+            blob.sga_buf,
             blob.n,
             blob.sig
         );
         mgr.heads[slot] = FmHead {
             at: blob.at,
+            sga_buf: blob.sga_buf,
             sig: blob.sig,
             n: blob.n,
             axis_mode: blob.axis_mode,
@@ -1863,7 +2381,9 @@ mod runtime {
             return false;
         }
         let at = h.at;
-        let delivered = gpu_refresh(&mut mgr.refresh, now_ms, at + 0x80, bytes) > 0;
+        let sga_buf = h.sga_buf;
+        let path = gpu_refresh(&mut mgr.refresh, now_ms, sga_buf, at + 0x80, bytes);
+        let delivered = path.delivered();
         mgr.ours.remove(&at);
         h.mine = false;
         h.cur.clear();
@@ -1871,7 +2391,10 @@ mod runtime {
         h.has_applied = false;
         h.display_pending = !delivered;
         let who = if slot == 0 { "Jason" } else { "Lucia" };
-        viper::log!("face_mesh: restored {who}'s LOD0 head to vanilla (gpu_refresh={delivered})");
+        viper::log!(
+            "face_mesh: restored {who}'s LOD0 head to vanilla (gpu_refresh={delivered}, path={})",
+            path.label()
+        );
         true
     }
 
@@ -2041,6 +2564,8 @@ mod runtime {
                 } else {
                     return;
                 }
+            } else if let Some(blob) = mgr.blobs.iter().find(|b| b.at == at && b.sga_buf != 0) {
+                mgr.heads[slot].sga_buf = blob.sga_buf;
             }
         }
 
@@ -2101,7 +2626,10 @@ mod runtime {
                         fm_holds(&mgr.heads[slot], expect)
                     };
                     if ok {
-                        let delivered = gpu_refresh(&mut mgr.refresh, now_ms, at + 0x80, bytes) > 0;
+                        let sga_buf = mgr.heads[slot].sga_buf;
+                        let delivered =
+                            gpu_refresh(&mut mgr.refresh, now_ms, sga_buf, at + 0x80, bytes)
+                                .delivered();
                         mgr.heads[slot].display_actor = ped;
                         mgr.heads[slot].display_pending = !delivered;
                     }
@@ -2199,7 +2727,9 @@ mod runtime {
         mgr.heads[slot].has_applied = true;
         mgr.debounce[slot].note_applied();
         mgr.ours.insert(at, FmOurs { orig: orig_clone, cur: out });
-        let delivered = gpu_refresh(&mut mgr.refresh, now_ms, at + 0x80, bytes) > 0;
+        let sga_buf = mgr.heads[slot].sga_buf;
+        let path = gpu_refresh(&mut mgr.refresh, now_ms, sga_buf, at + 0x80, bytes);
+        let delivered = path.delivered();
         mgr.heads[slot].display_actor = ped;
         mgr.heads[slot].display_pending = !delivered;
 
@@ -2207,9 +2737,10 @@ mod runtime {
             mgr.last_log_ms = now_ms;
             let who = if slot == 0 { "Jason" } else { "Lucia" };
             viper::log!(
-                "face_mesh: reshaped {who}'s LOD0 head ({moved}/{} verts, max {:.1} mm, gpu_refresh={delivered})",
+                "face_mesh: reshaped {who}'s LOD0 head ({moved}/{} verts, max {:.1} mm, gpu_refresh={delivered}, path={})",
                 mgr.heads[slot].n,
-                most * 1000.0
+                most * 1000.0,
+                path.label()
             );
         }
     }
@@ -2498,5 +3029,41 @@ mod tests {
             !is_head_state_dirty(mine, display_pending, has_applied, &applied),
             "restored head must transition cleanly from dirty=true -> dirty=false"
         );
+    }
+
+    #[test]
+    fn sga_gpu_refresh_descriptors_and_guards_match_rage9_layout() {
+        // 1. Pieces prologue detection: stock bytes => false, detoured JMP/FF => true.
+        assert!(!is_pieces_prologue_hooked(&GBUF_CREATE_STOCK_PROLOGUE));
+        assert!(is_pieces_prologue_hooked(&[0xE9, 0x12, 0x34, 0x56, 0x78]));
+
+        // 2. WC window & SGA_IMAGE_MAP guard: never lock d3d_res==0 streamed buffers outside WC.
+        assert!(!should_use_sga_map_lock(0, 0x1d7d_700000, 71_864, 0x2000_0000, 0x1000_0000));
+        assert!(should_use_sga_map_lock(0, 0x2001_0000, 71_864, 0x2000_0000, 0x1000_0000));
+        assert!(should_use_sga_map_lock(0x1337_0000, 0x1d7d_700000, 71_864, 0, 0));
+
+        // 3. Placed D3D12 resource + SRV descriptors for a streamed 0x4042 head VB (tf=0x1380).
+        let res = build_placed_resource_desc(71_864, 0);
+        assert_eq!(res[0], 1); // BUFFER
+        assert_eq!(res[4], 71_864);
+        assert_eq!(res[11], 1); // ROW_MAJOR
+
+        let gpu_va = 0x0000_001D_7D70_0080u64;
+        let srv = build_placed_srv_desc_x(8983, 8, 0, 0x1380, 0, gpu_va);
+        assert_eq!(srv[0], 0x27); // DXGI_FORMAT_R32_TYPELESS
+        assert_eq!(srv[1], 1); // D3D12_SRV_DIMENSION_BUFFER
+        assert_eq!(srv[2], 0x1688);
+        assert_eq!(srv[6], 8983);
+        assert_eq!(srv[8], 1); // RAW
+        assert_eq!(srv[10], gpu_va as u32);
+        assert_eq!(srv[11], (gpu_va >> 32) as u32);
+
+        // 4. Refresh path classification.
+        assert!(!GpuRefreshPath::None.delivered());
+        assert!(GpuRefreshPath::LarpRefresh.delivered());
+        assert!(GpuRefreshPath::DirectFill0.delivered());
+        assert!(GpuRefreshPath::GbufPieces.delivered());
+        assert!(GpuRefreshPath::SgaMapWc.delivered());
+        assert_eq!(GpuRefreshPath::GbufPieces.label(), "gbuf_pieces");
     }
 }
