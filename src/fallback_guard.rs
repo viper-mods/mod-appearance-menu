@@ -294,6 +294,27 @@ impl FallbackWatchdog {
         st.tripped = false;
     }
 
+    /// Records a deliberate player-initiated outfit change (e.g. car-trunk outfit selector or
+    /// native wardrobe) and consumes `ext_gen` so `evaluate()` never misclassifies it as a forced
+    /// GTA VI fallback swap.
+    pub fn note_deliberate_outfit_change<K, I>(
+        &mut self,
+        slot: usize,
+        model: u64,
+        items: &[Item],
+        catalog_ready: bool,
+        ext_gen: u32,
+        kind_of: K,
+        is_identity: I,
+    ) where
+        K: Fn(u32) -> Option<u32>,
+        I: Fn(u32) -> bool,
+    {
+        self.last_seen_ext_gen = ext_gen;
+        self.last_ext_trigger_ms = 0;
+        self.record_valid_outfit(slot, model, items, catalog_ready, kind_of, is_identity);
+    }
+
     /// Returns whether the 3-strike loop breaker is currently tripped for `slot`.
     pub fn is_tripped(&self, slot: usize) -> bool {
         self.leads.get(slot).is_some_and(|s| s.tripped)
@@ -1337,5 +1358,42 @@ mod tests {
             is_id,
         );
         assert_eq!(act, Some(FallbackAction::RestoreLastValid(naked)));
+    }
+
+    #[test]
+    fn body_only_and_car_trunk_swaps_never_revert_player_clothing() {
+        const TRUNK_TOP: u32 = 0x3101;
+        const TRUNK_PANTS: u32 = 0x3102;
+        const OLD_TOP: u32 = 0x3001;
+        const OLD_PANTS: u32 = 0x3002;
+        let kind_ext = |h: u32| -> Option<u32> {
+            match h {
+                TRUNK_TOP | OLD_TOP => Some(0xB717_4333),
+                TRUNK_PANTS | OLD_PANTS => Some(0x1D4C_528A),
+                _ => kind_of(h),
+            }
+        };
+        let old_outfit = vec![it(BODY_UP), it(BODY_LO), it(HEAD), it(HAIR), it(OLD_TOP), it(OLD_PANTS)];
+        let trunk_outfit = vec![it(BODY_UP), it(BODY_LO), it(HEAD), it(HAIR), it(TRUNK_TOP), it(TRUNK_PANTS)];
+
+        // 1. In Body Only mode (`naked_fallback_only = true`), clothed-to-clothed swap MUST NOT revert!
+        let mut wd_body = FallbackWatchdog::default();
+        wd_body.record_valid_outfit(1, 0xABCD, &old_outfit, true, kind_ext, is_identity);
+        assert_eq!(
+            wd_body.evaluate(1, 0xABCD, &trunk_outfit, true, 1, false, false, true, 5_000, false, kind_ext, is_identity),
+            None
+        );
+        assert_eq!(wd_body.last_valid_for(1), Some(trunk_outfit.as_slice()));
+
+        // 2. Even in Full mode (`naked_fallback_only = false`), deliberate car-trunk swap updates
+        //    `last_valid` and consumes `ext_gen` so subsequent ticks never revert it!
+        let mut wd_full = FallbackWatchdog::default();
+        wd_full.record_valid_outfit(1, 0xABCD, &old_outfit, true, kind_ext, is_identity);
+        wd_full.note_deliberate_outfit_change(1, 0xABCD, &trunk_outfit, true, 1, kind_ext, is_identity);
+        assert_eq!(
+            wd_full.evaluate(1, 0xABCD, &trunk_outfit, true, 1, false, false, false, 5_250, true, kind_ext, is_identity),
+            None
+        );
+        assert_eq!(wd_full.last_valid_for(1), Some(trunk_outfit.as_slice()));
     }
 }
