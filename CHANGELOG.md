@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.1.3-beta.1
+
+- **Runtime-agnostic 4-layer RAGE9 `sga::Buffer` GPU vertex refresh for Face Sculptor mesh sliders (`src/face_mesh.rs`)**: Preserves the owning `grcVertexBuffer*` (`sga_buf`) discovered during the `CPedDrawHandler` walk and extends `gpu_refresh()` beyond `larp_refresh` (now scanning both host `.exe` and PEB-loaded helper DLLs) and `0x009B_1CC0` with **Path 3 (`gbuf_create_resource` `0x0006_DC20` + `sgaDevice_CreatePlacedSRV` `0x04EC_C800`)** and **Path 4 (`SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` WC lock)** — all inside the leaf x64 VEH guard — so all 17 Face Sculptor mesh sliders render live on `vodka-9-bbc` and every other runtime on both vanilla and swapped `0x4042` heads.
+
 ## v2.1.2
 
 - **Fixed missing eyes on custom-head preset restore (`src/lib.rs`, `src/fast.rs`)**: `merge_body_only` and `fast::prepare_with_fallbacks` now preserve the ped's live critical anatomical body parts (`Head`, `Eyes / Eyeballs`, `Eyes / Eye caps`, `Teeth / Shape`, `Upper body`, `Lower body`) whenever a restored preset's piece for that slot is not yet indexed in the live catalog at boot (e.g. `FD4988A1` `Eyes eyeballs 1999`) or is refused by GTA VI, preventing hollow eye sockets on relaunch.
