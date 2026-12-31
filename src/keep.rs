@@ -17,6 +17,8 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use viper::appearance::Item;
+
 use crate::safe_mem;
 
 pub const FILE: &str = "wardrobe.txt";
@@ -287,6 +289,213 @@ fn ui_copy(src: &[u8], like: u32, hash: u32, name: u32, alloc: Alloc<'_>) -> Opt
 pub enum Given {
     Now,
     Already,
+}
+
+/// Live `CItemDatabase` (`CItemInfo`) status for a piece hash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ItemDbStatus {
+    /// Item has a `CItemInfo` row in `CItemDatabase` (vanilla catalog or kept via `wardrobe.txt`).
+    pub has_row: bool,
+    /// `CItemInfo + 0x18` bit 0 is set (restricted / non-saveable in native Safehouse Wardrobe).
+    pub restricted_flag: bool,
+}
+
+/// Known GTA VI 1.0.2.1 restricted/activity outfit & item hashes that cause the native Safehouse
+/// Wardrobe to refuse saving (`"Current outfit can't be saved"` `0x5D2F_D5C1` /
+/// `"Restricted ~1~ can't be saved"` `0x67F3_470B`).
+pub const RESTRICTED_ACTIVITY_HASHES: [u32; 6] = [
+    0x71FA_0D78, // ankletsprison_fr1_000_large_ws00_full (Lucia story prison anklet)
+    0xE3C0_7CEB, // bathrobe (CHARACTER_PLAYER_OUTFIT_ROBES_001)
+    0x7332_AB2E, // sleepwear 01 (CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_01)
+    0x6575_0FB3, // sleepwear 02 (CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_02)
+    0x5A9A_00A4, // gym / workout (CHARACTER_PLAYER_OUTFIT_WORKOUT)
+    0x84E5_08BA, // swimwear activity (CHARACTER_PLAYER_OUTFIT_SWIMWEAR)
+];
+
+/// Restricted activity / armor kinds that native Safehouse Wardrobe refuses to save.
+pub const RESTRICTED_KINDS: [u32; 5] = [
+    0x93D8_D754, // towel (shower towel)
+    0x2385_8DCE, // armorarm
+    0x6283_5DE4, // armorloadout
+    0x8E88_BCDE, // armorleg
+    0xF8BB_65BE, // armortorso
+];
+
+#[inline]
+pub const fn is_restricted_activity_hash(hash: u32) -> bool {
+    matches!(
+        hash,
+        0x71FA_0D78 | 0xE3C0_7CEB | 0x7332_AB2E | 0x6575_0FB3 | 0x5A9A_00A4 | 0x84E5_08BA
+    )
+}
+
+#[inline]
+pub const fn is_restricted_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        0x93D8_D754 | 0x2385_8DCE | 0x6283_5DE4 | 0x8E88_BCDE | 0xF8BB_65BE
+    )
+}
+
+/// Reason a worn clothing piece blocks GTA VI's native Safehouse Wardrobe from saving the outfit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveBlockerKind {
+    /// Lingering unowned anti-reset anchor (e.g. `0x71FA_0D78`, `0xBD78_0BCC`, etc.).
+    AntiResetAnchor,
+    /// Unowned saveable piece (vanilla catalog item OR non-catalog piece with a valid `keep_like`
+    /// template) that can be granted cleanly via `keep::keep`.
+    UnownedSaveable,
+    /// Restricted / activity / prison / mission / armor item (`CItemInfo + 0x18 & 1`, shower towel,
+    /// bathrobe, sleepwear, gym, activity swimwear, armor).
+    Restricted,
+    /// Non-catalog / NPC / pack item with no valid wardrobe template (`keep_like == None`).
+    /// Never forged into savegames — must be removed to save the outfit cleanly.
+    NonSaveable,
+}
+
+/// One diagnosed blocker on the player's currently worn outfit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveBlocker {
+    pub item: Item,
+    pub kind: SaveBlockerKind,
+    pub label: String,
+}
+
+/// Summary of all items currently blocking native Safehouse Wardrobe saving.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveDiagnosis {
+    pub blockers: Vec<SaveBlocker>,
+}
+
+impl SaveDiagnosis {
+    pub fn anchors(&self) -> usize {
+        self.blockers.iter().filter(|b| b.kind == SaveBlockerKind::AntiResetAnchor).count()
+    }
+
+    pub fn unowned(&self) -> usize {
+        self.blockers.iter().filter(|b| b.kind == SaveBlockerKind::UnownedSaveable).count()
+    }
+
+    pub fn restricted(&self) -> usize {
+        self.blockers.iter().filter(|b| b.kind == SaveBlockerKind::Restricted).count()
+    }
+
+    pub fn non_saveable(&self) -> usize {
+        self.blockers.iter().filter(|b| b.kind == SaveBlockerKind::NonSaveable).count()
+    }
+
+    pub fn total(&self) -> usize {
+        self.blockers.len()
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.blockers.is_empty()
+    }
+}
+
+/// Deterministic, savegame-safe fix plan produced by [`plan_wardrobe_save_fix`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WardrobeFixPlan {
+    /// Saveable unowned pieces to grant via `keep::keep` (`CInventory` + `wardrobe.txt`).
+    pub to_keep: Vec<Item>,
+    /// Lingering unowned anti-reset anchor hashes to strip from the live ped.
+    pub strip_anchors: Vec<u32>,
+    /// Restricted / activity / armor hashes to strip from the live ped.
+    pub strip_restricted: Vec<u32>,
+    /// Unsaveable non-catalog hashes (no `keep_like`) to strip from the live ped.
+    pub strip_non_saveable: Vec<u32>,
+    /// Blockers left untouched because removing them would drop the ped to `0` wearables.
+    pub kept_to_prevent_reset: Vec<u32>,
+    /// Resulting outfit after stripping anchors/restricted/non-saveable pieces (if any removed).
+    pub cleaned_items: Option<Vec<Item>>,
+}
+
+/// Classifies a single worn clothing piece for native Safehouse Wardrobe saving.
+///
+/// Returns `None` if the item is already saveable in the native Safehouse Wardrobe.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_wardrobe_save_item(
+    hash: u32,
+    kind_hash: Option<u32>,
+    db: ItemDbStatus,
+    listed: bool,
+    owned: bool,
+    is_mod_anchor: bool,
+    can_keep: bool,
+    kept_style_matches: bool,
+) -> Option<SaveBlockerKind> {
+    if is_mod_anchor && (hash == 0x71FA_0D78 || !owned) {
+        return Some(SaveBlockerKind::AntiResetAnchor);
+    }
+    if db.restricted_flag
+        || is_restricted_activity_hash(hash)
+        || kind_hash.is_some_and(is_restricted_kind)
+    {
+        return Some(SaveBlockerKind::Restricted);
+    }
+    if owned && (listed || db.has_row) && kept_style_matches {
+        return None;
+    }
+    if can_keep {
+        Some(SaveBlockerKind::UnownedSaveable)
+    } else {
+        Some(SaveBlockerKind::NonSaveable)
+    }
+}
+
+/// Builds a deterministic, 100% savegame-safe fix plan from `items` and `blockers`:
+/// 1. Schedules all `UnownedSaveable` items to be granted cleanly via `keep::keep`.
+/// 2. Strips `AntiResetAnchor`, then `Restricted`, then `NonSaveable` items — NEVER dropping the
+///    ped below 1 wearable anti-reset item (preventing GTA VI's default jeans+tank reset).
+pub fn plan_wardrobe_save_fix<K, I>(
+    items: &[Item],
+    blockers: &[SaveBlocker],
+    kind_of: K,
+    is_identity: I,
+) -> WardrobeFixPlan
+where
+    K: Fn(u32) -> Option<u32>,
+    I: Fn(u32) -> bool,
+{
+    let mut plan = WardrobeFixPlan::default();
+    for b in blockers {
+        if b.kind == SaveBlockerKind::UnownedSaveable {
+            if !plan.to_keep.iter().any(|it| it.hash == b.item.hash) {
+                plan.to_keep.push(b.item);
+            }
+        }
+    }
+
+    let mut working = items.to_vec();
+    for target_kind in [
+        SaveBlockerKind::AntiResetAnchor,
+        SaveBlockerKind::Restricted,
+        SaveBlockerKind::NonSaveable,
+    ] {
+        for b in blockers.iter().filter(|b| b.kind == target_kind) {
+            let hash = b.item.hash;
+            if !working.iter().any(|it| it.hash == hash) {
+                continue;
+            }
+            let candidate: Vec<Item> = working.iter().copied().filter(|it| it.hash != hash).collect();
+            if crate::anchor::has_anti_reset_item(&candidate, &kind_of, &is_identity) {
+                working = candidate;
+                match target_kind {
+                    SaveBlockerKind::AntiResetAnchor => plan.strip_anchors.push(hash),
+                    SaveBlockerKind::Restricted => plan.strip_restricted.push(hash),
+                    SaveBlockerKind::NonSaveable => plan.strip_non_saveable.push(hash),
+                    SaveBlockerKind::UnownedSaveable => {}
+                }
+            } else if !plan.kept_to_prevent_reset.contains(&hash) {
+                plan.kept_to_prevent_reset.push(hash);
+            }
+        }
+    }
+
+    if working.len() != items.len() {
+        plan.cleaned_items = Some(working);
+    }
+    plan
 }
 
 #[cfg(all(not(test), target_os = "windows", target_arch = "x86_64"))]
@@ -724,6 +933,29 @@ mod runtime {
         clothes().map(|c| c.items.iter().filter_map(|&i| hash_of(i)).collect()).unwrap_or_default()
     }
 
+    /// Reads `CItemDatabase` (`CItemInfo`) presence and `CItemInfo + 0x18` bit 0 (restricted /
+    /// non-saveable flag) safely for `hash`.
+    pub fn item_db_status(hash: u32) -> ItemDbStatus {
+        if hash == 0 || hooks::game_base() == 0 {
+            return ItemDbStatus::default();
+        }
+        let first = rd::<u8>(at(LOOKUP));
+        if !matches!(first, Some(0xE9 | 0xFF)) && !starts(LOOKUP) {
+            return ItemDbStatus::default();
+        }
+        let Some(ptr) = info(hash) else {
+            return ItemDbStatus::default();
+        };
+        if !safe_mem::valid_range(ptr, 0x20) {
+            return ItemDbStatus::default();
+        }
+        let flags = rd::<u32>(ptr + 0x18).unwrap_or(0);
+        ItemDbStatus {
+            has_row: true,
+            restricted_flag: (flags & 1) != 0,
+        }
+    }
+
     /// Sees to it that kept pieces are listed and with their character; for a timer.
     #[derive(Default)]
     pub struct Watch {
@@ -807,6 +1039,9 @@ mod stand_in {
     }
     pub fn owned() -> BTreeSet<u32> {
         BTreeSet::new()
+    }
+    pub fn item_db_status(_: u32) -> ItemDbStatus {
+        ItemDbStatus::default()
     }
     pub fn keep(_: &Kept) -> Result<Given, &'static str> {
         Err("no game")
@@ -950,5 +1185,112 @@ mod tests {
         let said = |i: usize| rd::<u32>(rd::<usize>(labels + i * UI_LABEL + 8).unwrap()).unwrap();
         assert_eq!((said(0), said(1)), (99, 55), "its own name, the rest as its like's");
         assert_eq!(rd::<u32>(text), Some(55), "the like keeps its name");
+    }
+
+    #[test]
+    fn wardrobe_save_classifier_identifies_all_blocker_types_and_clean_items() {
+        let ok_db = ItemDbStatus { has_row: true, restricted_flag: false };
+        let restricted_db = ItemDbStatus { has_row: true, restricted_flag: true };
+        let no_db = ItemDbStatus::default();
+
+        // 1. Owned vanilla catalog item -> clean (None).
+        assert_eq!(
+            classify_wardrobe_save_item(0x1001, Some(0x1D4C_528A), ok_db, true, true, false, true, true),
+            None
+        );
+        // 2. Owned vanilla starter item with CItemInfo row (even if not in piece lists) -> clean (None).
+        assert_eq!(
+            classify_wardrobe_save_item(0x1002, Some(0x1D4C_528A), ok_db, false, true, false, false, true),
+            None
+        );
+        // 3. Lingering unowned anti-reset anchors (Lucia prison anklet & Jason bangle).
+        assert_eq!(
+            classify_wardrobe_save_item(0x71FA_0D78, Some(0xC612_EE21), restricted_db, false, false, true, false, true),
+            Some(SaveBlockerKind::AntiResetAnchor)
+        );
+        assert_eq!(
+            classify_wardrobe_save_item(0xBD78_0BCC, Some(0x192E_2C0B), ok_db, true, false, true, true, true),
+            Some(SaveBlockerKind::AntiResetAnchor)
+        );
+        // 4. Owned Jason bangle (NOT unowned!) -> clean!
+        assert_eq!(
+            classify_wardrobe_save_item(0xBD78_0BCC, Some(0x192E_2C0B), ok_db, true, true, true, true, true),
+            None
+        );
+        // 5. Unowned vanilla or keepable NPC/pack piece -> UnownedSaveable.
+        assert_eq!(
+            classify_wardrobe_save_item(0x2001, Some(0x1B3E_549C), ok_db, true, false, false, true, true),
+            Some(SaveBlockerKind::UnownedSaveable)
+        );
+        assert_eq!(
+            classify_wardrobe_save_item(0x2002, Some(0x1B3E_549C), no_db, false, false, false, true, true),
+            Some(SaveBlockerKind::UnownedSaveable)
+        );
+        // 6. Restricted items: CItemInfo+0x18 bit 0, bathrobe, sleepwear, gym, swimwear, shower towel, armor.
+        assert_eq!(
+            classify_wardrobe_save_item(0x3001, Some(0x1B3E_549C), restricted_db, true, true, false, true, true),
+            Some(SaveBlockerKind::Restricted)
+        );
+        for h in [0xE3C0_7CEB, 0x7332_AB2E, 0x6575_0FB3, 0x5A9A_00A4, 0x84E5_08BA] {
+            assert_eq!(
+                classify_wardrobe_save_item(h, None, no_db, false, false, false, true, true),
+                Some(SaveBlockerKind::Restricted)
+            );
+        }
+        assert_eq!(
+            classify_wardrobe_save_item(0x3002, Some(0x93D8_D754), no_db, false, false, false, true, true),
+            Some(SaveBlockerKind::Restricted)
+        );
+        // 7. Non-catalog unkeepable item -> NonSaveable (never forged!).
+        assert_eq!(
+            classify_wardrobe_save_item(0x4001, Some(0x2558_4DB6), no_db, false, false, false, false, true),
+            Some(SaveBlockerKind::NonSaveable)
+        );
+    }
+
+    #[test]
+    fn plan_wardrobe_save_fix_keeps_saveables_strips_blockers_and_never_drops_to_zero_wearables() {
+        let body = Item { hash: 0x0001, variant: 1 };
+        let owned_pants = Item { hash: 0x1001, variant: 1 };
+        let unowned_shirt = Item { hash: 0x1002, variant: 1 };
+        let prison_anklet = Item { hash: 0x71FA_0D78, variant: 1 };
+        let towel = Item { hash: 0x9999, variant: 1 };
+        let unsaveable = Item { hash: 0x8888, variant: 1 };
+
+        let kind_of = |h: u32| match h {
+            0x0001 => Some(0xC8F7_2E9C), // bodyuppers
+            0x1001 => Some(0x1D4C_528A), // pants
+            0x1002 => Some(0x1B3E_549C), // shirts
+            0x71FA_0D78 => Some(0xC612_EE21), // anklets
+            0x9999 => Some(0x93D8_D754), // towel
+            0x8888 => Some(0x2558_4DB6), // camera gear
+            _ => None,
+        };
+        let is_identity = |h: u32| h == 0x0001;
+
+        let items = vec![body, owned_pants, unowned_shirt, prison_anklet, towel, unsaveable];
+        let blockers = vec![
+            SaveBlocker { item: unowned_shirt, kind: SaveBlockerKind::UnownedSaveable, label: String::from("Shirt") },
+            SaveBlocker { item: prison_anklet, kind: SaveBlockerKind::AntiResetAnchor, label: String::from("Anklet") },
+            SaveBlocker { item: towel, kind: SaveBlockerKind::Restricted, label: String::from("Towel") },
+            SaveBlocker { item: unsaveable, kind: SaveBlockerKind::NonSaveable, label: String::from("Camera") },
+        ];
+        let plan = plan_wardrobe_save_fix(&items, &blockers, kind_of, is_identity);
+        assert_eq!(plan.to_keep, vec![unowned_shirt]);
+        assert_eq!(plan.strip_anchors, vec![0x71FA_0D78]);
+        assert_eq!(plan.strip_restricted, vec![0x9999]);
+        assert_eq!(plan.strip_non_saveable, vec![0x8888]);
+        assert!(plan.kept_to_prevent_reset.is_empty());
+        assert_eq!(plan.cleaned_items, Some(vec![body, owned_pants, unowned_shirt]));
+
+        // Bare ped wearing ONLY a shower towel -> must NOT strip down to 0 wearables!
+        let bare_towel_items = vec![body, towel];
+        let bare_blockers = vec![
+            SaveBlocker { item: towel, kind: SaveBlockerKind::Restricted, label: String::from("Towel") },
+        ];
+        let bare_plan = plan_wardrobe_save_fix(&bare_towel_items, &bare_blockers, kind_of, is_identity);
+        assert!(bare_plan.strip_restricted.is_empty());
+        assert_eq!(bare_plan.kept_to_prevent_reset, vec![0x9999]);
+        assert_eq!(bare_plan.cleaned_items, None);
     }
 }

@@ -1301,3 +1301,25 @@ Nothing is worn	Nichts angezogen
 Not saved to the wardrobe: {#}	Nicht im Kleiderschrank gespeichert: {#}
 Saved to the wardrobe: {#}	Im Kleiderschrank gespeichert: {#}
 Clothes that aren't saved: {#}. To keep them: Clothes > Save to the wardrobe.	Nicht gespeicherte Kleidung: {#}. Zum Behalten: Kleidung > Im Kleiderschrank speichern.
+Fix current outfit for wardrobe save	Aktuelles Outfit zum Speichern reparieren
+Ready	Bereit
+{#} issues	{#} Probleme
+Strips lingering anchors, saves saveable pieces to the wardrobe, and removes restricted items so the outfit can be saved.	Entfernt Anker-Teile, speichert speicherbare Kleidung im Kleiderschrank und entfernt gesperrte Teile, damit das Outfit gespeichert werden kann.
+Diagnose wardrobe save blockers	Kleiderschrank-Speicherprobleme prüfen
+None	Keine
+Current outfit can be saved in the wardrobe at home.	Das aktuelle Outfit kann im Kleiderschrank zu Hause gespeichert werden.
+Anchors: {#}, Unowned: {#}, Restricted: {#}, Unsaveable: {#}	Anker: {#}, Nicht im Besitz: {#}, Gesperrt: {#}, Nicht speicherbar: {#}
+Anchor	Anker
+Lingering anti-reset anchor ({id}) blocks wardrobe save. Choose to remove it.	Übrig gebliebener Anker ({id}) blockiert das Speichern. Wählen, um ihn zu entfernen.
+Restricted	Gesperrt
+Restricted item ({id}) can't be saved in the wardrobe. Choose to remove it.	Gesperrtes Teil ({id}) kann nicht im Kleiderschrank gespeichert werden. Wählen, um es zu entfernen.
+The game's wardrobe has no place for things of this kind. Choose to remove it.	Der Kleiderschrank hat keinen Platz für diese Art von Gegenstand. Wählen, um es zu entfernen.
+No wardrobe save blockers found.	Keine Kleiderschrank-Speicherprobleme gefunden.
+Wardrobe save blockers: {#}	Kleiderschrank-Speicherprobleme: {#}
+Outfit is already ready to save in the wardrobe.	Das Outfit kann bereits im Kleiderschrank gespeichert werden.
+Put on at least one clothing item to remove the last restricted piece.	Ziehe mindestens ein Kleidungsstück an, um das letzte gesperrte Teil zu entfernen.
+Wardrobe save fixed: saved {#}, removed {#}	Outfit repariert: gespeichert {#}, entfernt {#}
+Wardrobe: Fix Current Outfit for Save	Kleiderschrank: Aktuelles Outfit reparieren
+Cleared lingering anti-reset anchor	Übrig gebliebenen Anker entfernt
+Fixed outfit for wardrobe save	Outfit zum Speichern im Kleiderschrank repariert
+Removed {label}	Entfernt: {label}

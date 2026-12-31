@@ -200,6 +200,11 @@ pub enum NativeEntry {
     StripAllClothing {
         label: String,
     },
+    /// Fixes the current outfit so GTA VI's native Safehouse Wardrobe can save it immediately
+    /// (strips lingering unowned anchors, saves saveable pieces, removes restricted/unsaveable items).
+    FixWardrobeSave {
+        label: String,
+    },
 }
 
 impl NativeEntry {
@@ -219,7 +224,8 @@ impl NativeEntry {
             | Self::BreastJiggle { label, .. }
             | Self::ToggleYieldIntimacy { label }
             | Self::RemovePiece { label, .. }
-            | Self::StripAllClothing { label } => label,
+            | Self::StripAllClothing { label }
+            | Self::FixWardrobeSave { label } => label,
         }
     }
 

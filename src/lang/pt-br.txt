@@ -1301,3 +1301,25 @@ Nothing is worn	Nada vestido
 Not saved to the wardrobe: {#}	Não salvos no guarda-roupa: {#}
 Saved to the wardrobe: {#}	Salvos no guarda-roupa: {#}
 Clothes that aren't saved: {#}. To keep them: Clothes > Save to the wardrobe.	Roupas não salvas: {#}. Para mantê-las: Roupas > Salvar no guarda-roupa.
+Fix current outfit for wardrobe save	Corrigir traje atual para salvar
+Ready	Pronto
+{#} issues	{#} problemas
+Strips lingering anchors, saves saveable pieces to the wardrobe, and removes restricted items so the outfit can be saved.	Remove peças-âncora pendentes, salva peças salváveis no guarda-roupa e remove itens restritos para que o traje possa ser salvo.
+Diagnose wardrobe save blockers	Verificar bloqueios do guarda-roupa
+None	Nenhum
+Current outfit can be saved in the wardrobe at home.	O traje atual pode ser salvo no guarda-roupa de casa.
+Anchors: {#}, Unowned: {#}, Restricted: {#}, Unsaveable: {#}	Peças-âncora: {#}, Não salvos: {#}, Restritos: {#}, Não salváveis: {#}
+Anchor	Peça-âncora
+Lingering anti-reset anchor ({id}) blocks wardrobe save. Choose to remove it.	A peça-âncora ({id}) bloqueia o salvamento no guarda-roupa. Escolha para remover.
+Restricted	Restrito
+Restricted item ({id}) can't be saved in the wardrobe. Choose to remove it.	O item restrito ({id}) não pode ser salvo no guarda-roupa. Escolha para remover.
+The game's wardrobe has no place for things of this kind. Choose to remove it.	O guarda-roupa do jogo não tem espaço para este tipo de item. Escolha para remover.
+No wardrobe save blockers found.	Nenhum bloqueio de salvamento encontrado.
+Wardrobe save blockers: {#}	Bloqueios de salvamento: {#}
+Outfit is already ready to save in the wardrobe.	O traje já está pronto para ser salvo no guarda-roupa.
+Put on at least one clothing item to remove the last restricted piece.	Vista pelo menos uma peça de roupa para remover o último item restrito.
+Wardrobe save fixed: saved {#}, removed {#}	Traje corrigido: salvos {#}, removidos {#}
+Wardrobe: Fix Current Outfit for Save	Guarda-roupa: Corrigir traje para salvar
+Cleared lingering anti-reset anchor	Peça-âncora pendente removida
+Fixed outfit for wardrobe save	Traje corrigido para o guarda-roupa
+Removed {label}	Removido: {label}

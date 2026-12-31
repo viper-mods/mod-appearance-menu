@@ -1624,6 +1624,7 @@ impl Wardrobe {
         let Some(anchor) = self.ensure_anchor_on_target(g, who, current_items, &mut target) else {
             return false;
         };
+        self.anchors.record_attached(model.hash(), anchor);
         self.last_pin_apply = 3; // 3 * 1.5s = 4.5s cooldown
         viper::log!(
             "appearance: anti-reset anchor {:08X}:{:08X} kept on {} ({:016X}, bbc_safe={})",
@@ -2259,6 +2260,7 @@ impl Wardrobe {
             Some(crate::fallback_guard::FallbackAction::AttachAnchor) => {
                 let mut target = current_items.clone();
                 if let Some(anchor) = self.ensure_anchor_on_target(g, who, &current_items, &mut target) {
+                    self.anchors.record_attached(model.hash(), anchor);
                     viper::log!(
                         "fallback_guard: fast 250ms anchor {:08X}:{:08X} attached (model={:016X}, ext={ext_changed}, exit={just_exited}, ext_mod={ext_outfit_mod})",
                         anchor.hash,

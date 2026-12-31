@@ -1301,3 +1301,25 @@ Nothing is worn	什么都没穿
 Not saved to the wardrobe: {#}	未保存到衣柜：{#}
 Saved to the wardrobe: {#}	已保存到衣柜：{#}
 Clothes that aren't saved: {#}. To keep them: Clothes > Save to the wardrobe.	未保存的衣服：{#}。如要保留：衣服 > 保存到衣柜。
+Fix current outfit for wardrobe save	修复当前服装以保存到衣柜
+Ready	就绪
+{#} issues	{#} 个问题
+Strips lingering anchors, saves saveable pieces to the wardrobe, and removes restricted items so the outfit can be saved.	移除留下的锚点，将可保存的衣物保存到衣柜，并移除受限物品，使服装可以保存。
+Diagnose wardrobe save blockers	查看无法保存到衣柜的项目
+None	无
+Current outfit can be saved in the wardrobe at home.	当前服装可以保存到家中的衣柜。
+Anchors: {#}, Unowned: {#}, Restricted: {#}, Unsaveable: {#}	锚点：{#}，未保存：{#}，受限：{#}，不可保存：{#}
+Anchor	锚点
+Lingering anti-reset anchor ({id}) blocks wardrobe save. Choose to remove it.	留下的锚点（{id}）会让服装无法保存到衣柜。选择以移除。
+Restricted	受限
+Restricted item ({id}) can't be saved in the wardrobe. Choose to remove it.	受限物品（{id}）无法保存到衣柜。选择以移除。
+The game's wardrobe has no place for things of this kind. Choose to remove it.	游戏的衣柜没有这类物品的位置。选择以移除。
+No wardrobe save blockers found.	未发现无法保存到衣柜的项目。
+Wardrobe save blockers: {#}	无法保存到衣柜的项目：{#}
+Outfit is already ready to save in the wardrobe.	当前服装已可直接保存到衣柜。
+Put on at least one clothing item to remove the last restricted piece.	请先穿上一件衣物，才能移除最后一件受限物品。
+Wardrobe save fixed: saved {#}, removed {#}	已修复保存：已保存 {#}，已移除 {#}
+Wardrobe: Fix Current Outfit for Save	衣柜：修复当前服装以保存
+Cleared lingering anti-reset anchor	已移除留下的锚点
+Fixed outfit for wardrobe save	已修复服装以保存到衣柜
+Removed {label}	已移除：{label}

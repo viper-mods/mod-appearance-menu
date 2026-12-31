@@ -1301,3 +1301,25 @@ Nothing is worn	Nic nie jest założone
 Not saved to the wardrobe: {#}	Nie zapisano w szafie: {#}
 Saved to the wardrobe: {#}	Zapisano w szafie: {#}
 Clothes that aren't saved: {#}. To keep them: Clothes > Save to the wardrobe.	Niezapisane ubrania: {#}. Aby je zachować: Ubrania > Zapisz w szafie.
+Fix current outfit for wardrobe save	Napraw strój do zapisu w szafie
+Ready	Gotowe
+{#} issues	{#} problemy
+Strips lingering anchors, saves saveable pieces to the wardrobe, and removes restricted items so the outfit can be saved.	Usuwa pozostałe kotwice, zapisuje możliwe ubrania w szafie i usuwa zablokowane elementy, aby można było zapisać strój.
+Diagnose wardrobe save blockers	Sprawdź blokady zapisu w szafie
+None	Brak
+Current outfit can be saved in the wardrobe at home.	Obecny strój można zapisać w szafie w domu.
+Anchors: {#}, Unowned: {#}, Restricted: {#}, Unsaveable: {#}	Kotwice: {#}, Nieposiadane: {#}, Zablokowane: {#}, Niezapisywalne: {#}
+Anchor	Kotwica
+Lingering anti-reset anchor ({id}) blocks wardrobe save. Choose to remove it.	Pozostała kotwica ({id}) blokuje zapis w szafie. Wybierz, aby usunąć.
+Restricted	Zablokowane
+Restricted item ({id}) can't be saved in the wardrobe. Choose to remove it.	Zablokowany element ({id}) nie może zostać zapisany w szafie. Wybierz, aby usunąć.
+The game's wardrobe has no place for things of this kind. Choose to remove it.	W szafie gry nie ma miejsca na tego typu przedmioty. Wybierz, aby usunąć.
+No wardrobe save blockers found.	Nie znaleziono blokad zapisu w szafie.
+Wardrobe save blockers: {#}	Blokady zapisu w szafie: {#}
+Outfit is already ready to save in the wardrobe.	Strój jest już gotowy do zapisania w szafie.
+Put on at least one clothing item to remove the last restricted piece.	Załóż co najmniej jeden element ubioru, aby usunąć ostatni zablokowany element.
+Wardrobe save fixed: saved {#}, removed {#}	Naprawiono zapis: zapisano {#}, usunięto {#}
+Wardrobe: Fix Current Outfit for Save	Szafa: Napraw obecny strój do zapisu
+Cleared lingering anti-reset anchor	Usunięto pozostałą kotwicę
+Fixed outfit for wardrobe save	Naprawiono strój do zapisu w szafie
+Removed {label}	Usunięto: {label}

@@ -1301,3 +1301,25 @@ Nothing is worn	Ничего не надето
 Not saved to the wardrobe: {#}	Не сохранено в гардероб: {#}
 Saved to the wardrobe: {#}	Сохранено в гардероб: {#}
 Clothes that aren't saved: {#}. To keep them: Clothes > Save to the wardrobe.	Несохранённых вещей: {#}. Чтобы они не пропали: Одежда > Сохранить в гардероб.
+Fix current outfit for wardrobe save	Исправить наряд для сохранения в гардеробе
+Ready	Готово
+{#} issues	проблем: {#}
+Strips lingering anchors, saves saveable pieces to the wardrobe, and removes restricted items so the outfit can be saved.	Снимает лишние якоря, сохраняет доступные вещи в гардероб и убирает ограниченные предметы, чтобы наряд можно было сохранить.
+Diagnose wardrobe save blockers	Проверить причины запрета сохранения
+None	Нет
+Current outfit can be saved in the wardrobe at home.	Текущий наряд можно сохранить в гардеробе дома.
+Anchors: {#}, Unowned: {#}, Restricted: {#}, Unsaveable: {#}	Якоря: {#}, Нет в гардеробе: {#}, Ограниченные: {#}, Не сохраняются: {#}
+Anchor	Якорь
+Lingering anti-reset anchor ({id}) blocks wardrobe save. Choose to remove it.	Оставшийся якорь ({id}) мешает сохранению в гардеробе. Выберите, чтобы снять.
+Restricted	Ограничено
+Restricted item ({id}) can't be saved in the wardrobe. Choose to remove it.	Ограниченный предмет ({id}) нельзя сохранить в гардеробе. Выберите, чтобы снять.
+The game's wardrobe has no place for things of this kind. Choose to remove it.	В гардеробе игры нет места для вещей этого типа. Выберите, чтобы снять.
+No wardrobe save blockers found.	Проблем с сохранением в гардеробе не найдено.
+Wardrobe save blockers: {#}	Мешают сохранению в гардеробе: {#}
+Outfit is already ready to save in the wardrobe.	Наряд уже готов к сохранению в гардеробе.
+Put on at least one clothing item to remove the last restricted piece.	Наденьте хотя бы одну вещь, чтобы снять последний ограниченный предмет.
+Wardrobe save fixed: saved {#}, removed {#}	Наряд исправлен: сохранено {#}, снято {#}
+Wardrobe: Fix Current Outfit for Save	Гардероб: Исправить наряд для сохранения
+Cleared lingering anti-reset anchor	Снят оставшийся якорь
+Fixed outfit for wardrobe save	Наряд исправлен для сохранения в гардеробе
+Removed {label}	Снято: {label}

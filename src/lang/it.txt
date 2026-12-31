@@ -1301,3 +1301,25 @@ Nothing is worn	Non indossa nulla
 Not saved to the wardrobe: {#}	Non salvati nel guardaroba: {#}
 Saved to the wardrobe: {#}	Salvati nel guardaroba: {#}
 Clothes that aren't saved: {#}. To keep them: Clothes > Save to the wardrobe.	Vestiti non salvati: {#}. Per tenerli: Vestiti > Salva nel guardaroba.
+Fix current outfit for wardrobe save	Sistema completo per il salvataggio
+Ready	Pronto
+{#} issues	{#} problemi
+Strips lingering anchors, saves saveable pieces to the wardrobe, and removes restricted items so the outfit can be saved.	Rimuove gli ancoraggi rimasti, salva i capi salvabili nel guardaroba e rimuove gli oggetti limitati per poter salvare il completo.
+Diagnose wardrobe save blockers	Controlla blocchi salvataggio guardaroba
+None	Nessuno
+Current outfit can be saved in the wardrobe at home.	Il completo attuale può essere salvato nel guardaroba di casa.
+Anchors: {#}, Unowned: {#}, Restricted: {#}, Unsaveable: {#}	Ancoraggi: {#}, Non posseduti: {#}, Limitati: {#}, Non salvabili: {#}
+Anchor	Ancoraggio
+Lingering anti-reset anchor ({id}) blocks wardrobe save. Choose to remove it.	L'ancoraggio ({id}) blocca il salvataggio nel guardaroba. Seleziona per rimuoverlo.
+Restricted	Limitato
+Restricted item ({id}) can't be saved in the wardrobe. Choose to remove it.	L'oggetto limitato ({id}) non può essere salvato nel guardaroba. Seleziona per rimuoverlo.
+The game's wardrobe has no place for things of this kind. Choose to remove it.	Il guardaroba del gioco non ha posto per oggetti di questo tipo. Seleziona per rimuoverlo.
+No wardrobe save blockers found.	Nessun blocco al salvataggio trovato.
+Wardrobe save blockers: {#}	Blocchi salvataggio guardaroba: {#}
+Outfit is already ready to save in the wardrobe.	Il completo è già pronto per essere salvato nel guardaroba.
+Put on at least one clothing item to remove the last restricted piece.	Indossa almeno un capo di abbigliamento per rimuovere l'ultimo pezzo limitato.
+Wardrobe save fixed: saved {#}, removed {#}	Salvataggio sistemato: salvati {#}, rimossi {#}
+Wardrobe: Fix Current Outfit for Save	Guardaroba: Sistema completo per salvare
+Cleared lingering anti-reset anchor	Ancoraggio rimasto rimosso
+Fixed outfit for wardrobe save	Completo sistemato per il guardaroba
+Removed {label}	Rimosso: {label}

@@ -150,11 +150,13 @@ where
 
 /// Per-character memory of the smallest tiny anchor accessories seen during this session, separated
 /// into standalone (`any`) and `bbc-mods`-safe (`bbc_safe`) pools so switching modes always picks an
-/// appropriate anchor.
+/// appropriate anchor. Also remembers the last anchor dynamically attached by Appearance Menu per
+/// character model so it can be auto-cleared cleanly once real clothes are worn.
 #[derive(Clone, Debug, Default)]
 pub struct AnchorMemory {
     last_any: BTreeMap<u64, Item>,
     last_bbc_safe: BTreeMap<u64, Item>,
+    last_attached: BTreeMap<u64, Item>,
 }
 
 impl AnchorMemory {
@@ -181,6 +183,23 @@ impl AnchorMemory {
             &self.last_any
         };
         map.get(&model).copied().filter(|i| !refused.contains(i))
+    }
+
+    /// Records that Appearance Menu attached `item` as an anti-reset anchor on `model`.
+    pub fn record_attached(&mut self, model: u64, item: Item) {
+        if model != 0 && item.hash != 0 {
+            self.last_attached.insert(model, item);
+        }
+    }
+
+    /// Returns the last anchor dynamically attached by Appearance Menu on `model`, if any.
+    pub fn attached_for(&self, model: u64) -> Option<Item> {
+        self.last_attached.get(&model).copied()
+    }
+
+    /// Clears the recorded dynamically attached anchor for `model` once stripped/replaced.
+    pub fn clear_attached(&mut self, model: u64) {
+        self.last_attached.remove(&model);
     }
 }
 
@@ -274,6 +293,73 @@ const RESIDENT_ANCHORS_FEMALE: [(u32, u32, bool); 2] = [
     (0x71FA_0D78, USUAL_VARIANT, true),
     (0x2416_B112, USUAL_VARIANT, false),
 ];
+
+/// All known cross-mod resident anti-reset anchor hashes used by `Appearance Menu`, `Outfit Tools`,
+/// and `Combat Clothing Damage` (Jason `_mr1_` + Lucia `_fr1_`).
+pub const KNOWN_MOD_ANCHORS: [u32; 5] = [
+    0xBD78_0BCC, // braceletbangle_mr1_002_large_ws00_full (Jason, bbc-safe)
+    0x3C0C_BB33, // ringssignet_mr1_002_regular_ws00_full (Jason, standalone)
+    0x82F4_0164, // ringsassort_mr1_009_regular_ws00_full (Jason, standalone)
+    0x71FA_0D78, // ankletsprison_fr1_000_large_ws00_full (Lucia, restricted story prison anklet!)
+    0x2416_B112, // ringsassort_fr1_004_regular_ws00_full (Lucia, standalone)
+];
+
+/// Returns `true` if `hash` is one of the known resident anti-reset anchors shared across
+/// `Appearance Menu`, `Outfit Tools`, and `Combat Clothing Damage`.
+#[inline]
+pub const fn is_known_mod_anchor(hash: u32) -> bool {
+    matches!(
+        hash,
+        0xBD78_0BCC | 0x3C0C_BB33 | 0x82F4_0164 | 0x71FA_0D78 | 0x2416_B112
+    )
+}
+
+/// Strips lingering unowned anti-reset anchors from `items` whenever the ped is wearing at least
+/// one OTHER real wearable clothing/piercing item (so stripping the anchor never drops the ped to
+/// `0` wearables and never triggers GTA VI's default jeans+tank reset).
+///
+/// An item is stripped when:
+/// - `is_known_mod_anchor(item.hash) || extra_mod_anchors.contains(&item.hash)`, AND
+/// - `!preserve_hashes.contains(&item.hash)` (e.g. a piece the player just explicitly equipped), AND
+/// - `item.hash == 0x71FA_0D78 || !is_owned(item.hash)` (never strips an accessory the player
+///   legitimately owns in `CInventory`, except Lucia's restricted story prison anklet `0x71FA_0D78`).
+///
+/// Returns `Some((cleaned, stripped_hashes))` if at least one lingering unowned anchor was removed
+/// and the remaining outfit still satisfies `has_anti_reset_item`; otherwise `None`.
+pub fn strip_lingering_unowned_anchors<K, I, O>(
+    items: &[Item],
+    extra_mod_anchors: &[u32],
+    preserve_hashes: &[u32],
+    kind_of: K,
+    is_identity: I,
+    is_owned: O,
+) -> Option<(Vec<Item>, Vec<u32>)>
+where
+    K: Fn(u32) -> Option<u32>,
+    I: Fn(u32) -> bool,
+    O: Fn(u32) -> bool,
+{
+    let mut stripped = Vec::new();
+    let mut cleaned = Vec::with_capacity(items.len());
+    for &it in items {
+        let is_mod_anchor = is_known_mod_anchor(it.hash) || extra_mod_anchors.contains(&it.hash);
+        let should_strip = is_mod_anchor
+            && !preserve_hashes.contains(&it.hash)
+            && (it.hash == 0x71FA_0D78 || !is_owned(it.hash));
+        if should_strip {
+            stripped.push(it.hash);
+        } else {
+            cleaned.push(it);
+        }
+    }
+    if stripped.is_empty() {
+        return None;
+    }
+    if !has_anti_reset_item(&cleaned, &kind_of, &is_identity) {
+        return None;
+    }
+    Some((cleaned, stripped))
+}
 
 /// Returns an always-resident base-game tiny anchor accessory for `is_male`, skipping any item in
 /// `refused` and respecting `bbc_safe_only`.
@@ -547,5 +633,80 @@ mod tests {
             assert_eq!(anchor_priority(k, false), None);
             assert_eq!(anchor_priority(k, true), None);
         }
+    }
+
+    #[test]
+    fn strip_lingering_unowned_anchors_clears_when_clothed_and_keeps_when_bare_or_owned() {
+        let body = Item { hash: 0x0001, variant: 1 };
+        let jeans = Item { hash: 0x0002, variant: 1 };
+        let prison_anklet = Item { hash: 0x71FA_0D78, variant: USUAL_VARIANT };
+        let jason_bangle = Item { hash: 0xBD78_0BCC, variant: USUAL_VARIANT };
+        let jason_ring = Item { hash: 0x3C0C_BB33, variant: USUAL_VARIANT };
+        let custom_anchor = Item { hash: 0xAABB_CCDD, variant: USUAL_VARIANT };
+
+        let kind_of = |h: u32| match h {
+            0x0001 => Some(0xC8F7_2E9C), // bodyuppers
+            0x0002 => Some(0x1D4C_528A), // pants
+            0x71FA_0D78 => Some(0xC612_EE21), // anklets
+            0xBD78_0BCC => Some(0x192E_2C0B), // braceletleft
+            0x3C0C_BB33 => Some(0x7939_AA29), // rings
+            0xAABB_CCDD => Some(0xC612_EE21), // catalog anklet
+            _ => None,
+        };
+        let is_identity = |h: u32| h == 0x0001;
+
+        // 1. Bare ped with ONLY an unowned anchor -> MUST keep anchor to avoid jeans+tank reset!
+        assert_eq!(
+            strip_lingering_unowned_anchors(&[body, prison_anklet], &[], &[], kind_of, is_identity, |_| false),
+            None
+        );
+
+        // 2. Clothed Lucia with lingering unowned prison anklet + custom AM anchor -> strips both!
+        let (cleaned, stripped) = strip_lingering_unowned_anchors(
+            &[body, jeans, prison_anklet, custom_anchor],
+            &[custom_anchor.hash],
+            &[],
+            kind_of,
+            is_identity,
+            |_| false,
+        )
+        .expect("should strip lingering anchors when real clothes are worn");
+        assert_eq!(cleaned, vec![body, jeans]);
+        assert_eq!(stripped, vec![0x71FA_0D78, 0xAABB_CCDD]);
+
+        // 3. Clothed Jason who OWNS `0xBD78_0BCC` in CInventory, plus unowned `0x3C0C_BB33` ->
+        //    preserves owned bangle, strips unowned ring!
+        let (cleaned_j, stripped_j) = strip_lingering_unowned_anchors(
+            &[body, jeans, jason_bangle, jason_ring],
+            &[],
+            &[],
+            kind_of,
+            is_identity,
+            |h| h == 0xBD78_0BCC,
+        )
+        .expect("should strip unowned ring only");
+        assert_eq!(cleaned_j, vec![body, jeans, jason_bangle]);
+        assert_eq!(stripped_j, vec![0x3C0C_BB33]);
+
+        // 4. Preserve list protects a bracelet explicitly equipped right now.
+        assert_eq!(
+            strip_lingering_unowned_anchors(
+                &[body, jeans, jason_bangle],
+                &[],
+                &[jason_bangle.hash],
+                kind_of,
+                is_identity,
+                |_| false,
+            ),
+            None
+        );
+
+        // 5. AnchorMemory tracks & clears dynamically attached anchors per model.
+        let mut mem = AnchorMemory::default();
+        assert_eq!(mem.attached_for(42), None);
+        mem.record_attached(42, custom_anchor);
+        assert_eq!(mem.attached_for(42), Some(custom_anchor));
+        mem.clear_attached(42);
+        assert_eq!(mem.attached_for(42), None);
     }
 }

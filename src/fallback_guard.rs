@@ -1396,4 +1396,85 @@ mod tests {
         );
         assert_eq!(wd_full.last_valid_for(1), Some(trunk_outfit.as_slice()));
     }
+
+    #[test]
+    fn watchdog_does_not_fight_or_reattach_anchor_when_clothes_are_worn() {
+        const LUCIA_ANKLET: u32 = 0x71FA_0D78;
+        const JASON_BANGLE: u32 = 0xBD78_0BCC;
+        let kind_ext = |h: u32| -> Option<u32> {
+            match h {
+                LUCIA_ANKLET => Some(0xC612_EE21), // anklets
+                JASON_BANGLE => Some(0x192E_2C0B), // braceletleft
+                _ => kind_of(h),
+            }
+        };
+
+        let clothed_with_anchor = vec![
+            it(BODY_UP),
+            it(BODY_LO),
+            it(HEAD),
+            it(HAIR),
+            it(JEANS),
+            it(TANK),
+            it(LUCIA_ANKLET),
+        ];
+        let clothed_clean = vec![
+            it(BODY_UP),
+            it(BODY_LO),
+            it(HEAD),
+            it(HAIR),
+            it(JEANS),
+            it(TANK),
+        ];
+        let bare_only = vec![it(BODY_UP), it(BODY_LO), it(HEAD), it(HAIR)];
+
+        // 1. Even in Full mode (`keep_anchor = true`, `naked_fallback_only = false`) right after
+        //    Wardrobe exit with an external apply gen bump, stripping a lingering unowned anchor
+        //    while real clothes are worn MUST NOT trigger `AttachAnchor` or `RestoreLastValid`!
+        let mut wd = FallbackWatchdog::default();
+        wd.record_valid_outfit(1, 0xABCD, &clothed_with_anchor, true, kind_ext, is_identity);
+        let act = wd.evaluate(
+            1,
+            0xABCD,
+            &clothed_clean,
+            true,
+            1,
+            true,
+            false,
+            false,
+            5_000,
+            true,
+            kind_ext,
+            is_identity,
+        );
+        assert_eq!(act, None);
+        assert_eq!(wd.last_valid_for(1), Some(clothed_clean.as_slice()));
+
+        // 2. Same for Jason's bangle (`0xBD78_0BCC`) via `note_deliberate_outfit_change`.
+        let jason_with_anchor = vec![it(BODY_UP), it(BODY_LO), it(HEAD), it(HAIR), it(JEANS), it(JASON_BANGLE)];
+        let jason_clean = vec![it(BODY_UP), it(BODY_LO), it(HEAD), it(HAIR), it(JEANS)];
+        wd.record_valid_outfit(0, 0xBEEF, &jason_with_anchor, true, kind_ext, is_identity);
+        wd.note_deliberate_outfit_change(0, 0xBEEF, &jason_clean, true, 2, kind_ext, is_identity);
+        assert_eq!(
+            wd.evaluate(0, 0xBEEF, &jason_clean, true, 2, true, false, false, 7_000, true, kind_ext, is_identity),
+            None
+        );
+
+        // 3. Truly bare ped (0 wearables) STILL attaches an anchor when `keep_anchor = true`.
+        let bare_act = wd.evaluate(
+            1,
+            0xABCD,
+            &bare_only,
+            true,
+            3,
+            false,
+            false,
+            false,
+            9_000,
+            true,
+            kind_ext,
+            is_identity,
+        );
+        assert_eq!(bare_act, Some(FallbackAction::AttachAnchor));
+    }
 }

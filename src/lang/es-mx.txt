@@ -1301,3 +1301,25 @@ Nothing is worn	No lleva nada
 Not saved to the wardrobe: {#}	Sin guardar en el clóset: {#}
 Saved to the wardrobe: {#}	Guardado en el clóset: {#}
 Clothes that aren't saved: {#}. To keep them: Clothes > Save to the wardrobe.	Ropa sin guardar: {#}. Para conservarla: Ropa > Guardar en el clóset.
+Fix current outfit for wardrobe save	Arreglar atuendo actual para guardar
+Ready	Listo
+{#} issues	{#} problemas
+Strips lingering anchors, saves saveable pieces to the wardrobe, and removes restricted items so the outfit can be saved.	Quita anclas pendientes, guarda las prendas guardables en el armario y quita los artículos restringidos para poder guardar el atuendo.
+Diagnose wardrobe save blockers	Revisar bloqueos de guardado del armario
+None	Ninguno
+Current outfit can be saved in the wardrobe at home.	El atuendo actual se puede guardar en el armario de casa.
+Anchors: {#}, Unowned: {#}, Restricted: {#}, Unsaveable: {#}	Anclas: {#}, Sin tener: {#}, Restringidos: {#}, No guardables: {#}
+Anchor	Ancla
+Lingering anti-reset anchor ({id}) blocks wardrobe save. Choose to remove it.	El ancla ({id}) bloquea el guardado en el armario. Elígela para quitarla.
+Restricted	Restringido
+Restricted item ({id}) can't be saved in the wardrobe. Choose to remove it.	El artículo restringido ({id}) no se puede guardar en el armario. Elígelo para quitarlo.
+The game's wardrobe has no place for things of this kind. Choose to remove it.	El armario del juego no tiene lugar para este tipo de prenda. Elígela para quitarla.
+No wardrobe save blockers found.	No se encontraron bloqueos de guardado.
+Wardrobe save blockers: {#}	Bloqueos de guardado del armario: {#}
+Outfit is already ready to save in the wardrobe.	El atuendo ya está listo para guardarse en el armario.
+Put on at least one clothing item to remove the last restricted piece.	Ponte al menos una prenda para quitar el último artículo restringido.
+Wardrobe save fixed: saved {#}, removed {#}	Guardado arreglado: guardados {#}, quitados {#}
+Wardrobe: Fix Current Outfit for Save	Armario: Arreglar atuendo para guardar
+Cleared lingering anti-reset anchor	Ancla pendiente eliminada
+Fixed outfit for wardrobe save	Atuendo arreglado para guardar en el armario
+Removed {label}	Quitado: {label}

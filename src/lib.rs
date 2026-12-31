@@ -733,9 +733,15 @@ struct Piece {
 /// A row of the page about the game's wardrobe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeepRow {
+    /// Fixes the current outfit for native Safehouse Wardrobe saving.
+    FixOutfit,
+    /// Reports exact counts and names/hashes of any items blocking Wardrobe save.
+    Diagnose,
     /// Saves everything worn that isn't saved.
     All,
     Save(Item),
+    /// Strips a blocking item (anchor, restricted, or non-saveable) from the current outfit.
+    Strip(u32),
     /// Kept by this mod: can be taken out.
     Out(u32),
     /// The game's own doing, or nothing to choose.
@@ -3630,13 +3636,24 @@ impl Wardrobe {
 
     /// The piece of the game that shows where a piece belongs in the wardrobe: itself, or the most alike.
     fn keep_like(&self, model: u64, hash: u32, listed: &BTreeSet<u32>, owned: &BTreeSet<u32>) -> Option<u32> {
+        if keep::is_restricted_activity_hash(hash)
+            || self.piece_kind_of(hash).is_some_and(keep::is_restricted_kind)
+            || keep::item_db_status(hash).restricted_flag
+        {
+            return None;
+        }
         if listed.contains(&hash) && !self.kept.iter().any(|k| k.model == model && k.hash == hash && k.like != hash) {
             return Some(hash);
         }
         let p = &self.pieces[*self.by_hash.get(&hash)?];
         listed
             .iter()
-            .filter(|&&h| h != hash && !self.kept.iter().any(|k| k.model == model && k.hash == h && k.like != h))
+            .filter(|&&h| {
+                h != hash
+                    && !self.kept.iter().any(|k| k.model == model && k.hash == h && k.like != h)
+                    && !keep::is_restricted_activity_hash(h)
+                    && !keep::item_db_status(h).restricted_flag
+            })
             .filter_map(|h| Some((*h, &self.pieces[*self.by_hash.get(h)?])))
             .filter_map(|(h, q)| {
                 let kind = if q.kind_hash == p.kind_hash {
@@ -3654,32 +3671,531 @@ impl Wardrobe {
             .map(|(_, h)| h.0)
     }
 
+    fn attached_anchors_for(&self, model: u64) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Some(it) = self.anchors.attached_for(model) {
+            out.push(it.hash);
+        }
+        if let Some(slot) = self.active_lead_slot(Model::from_hash(model)) {
+            let lead_hash = self.lead_model_for(slot).hash();
+            if let Some(it) = self.anchors.attached_for(lead_hash) {
+                if !out.contains(&it.hash) {
+                    out.push(it.hash);
+                }
+            }
+            let base_lead = if slot == 0 { LEAD_MAN.hash() } else { LEAD_WOMAN.hash() };
+            if let Some(it) = self.anchors.attached_for(base_lead) {
+                if !out.contains(&it.hash) {
+                    out.push(it.hash);
+                }
+            }
+        }
+        out
+    }
+
+    fn item_display_label(&self, hash: u32) -> String {
+        if let Some(&pi) = self.by_hash.get(&hash) {
+            return self.pieces[pi].label.clone();
+        }
+        match hash {
+            0x71FA_0D78 => String::from("Prison anklet"),
+            0xBD78_0BCC => String::from("Bangle bracelet"),
+            0x3C0C_BB33 | 0x82F4_0164 | 0x2416_B112 => String::from("Anchor ring"),
+            0xE3C0_7CEB => String::from("Bathrobe"),
+            0x7332_AB2E | 0x6575_0FB3 => String::from("Sleepwear"),
+            0x5A9A_00A4 => String::from("Workout outfit"),
+            0x84E5_08BA => String::from("Swimwear"),
+            _ => format!("{hash:08X}"),
+        }
+    }
+
+    /// Diagnoses every currently worn item that would cause GTA VI's native Safehouse Wardrobe to
+    /// refuse saving (`"Current outfit can't be saved"` / `"Restricted ~1~ can't be saved"`).
+    fn diagnose_wardrobe_save(
+        &self,
+        key: u64,
+        model_hash: u64,
+        live_items: &[Item],
+        listed: &BTreeSet<u32>,
+        owned: &BTreeSet<u32>,
+    ) -> keep::SaveDiagnosis {
+        let mut extra = self.attached_anchors_for(model_hash);
+        for h in self.attached_anchors_for(key) {
+            if !extra.contains(&h) {
+                extra.push(h);
+            }
+        }
+        let mut blockers = Vec::new();
+        for &i in live_items {
+            if i.hash == 0 {
+                continue;
+            }
+            let kind_hash = self.piece_kind_of(i.hash);
+            let is_mod_anchor = anchor::is_known_mod_anchor(i.hash) || extra.contains(&i.hash);
+            let is_known_restricted = keep::is_restricted_activity_hash(i.hash)
+                || kind_hash.is_some_and(keep::is_restricted_kind);
+            let is_body_part = self
+                .by_hash
+                .get(&i.hash)
+                .map_or_else(|| self.is_identity_hash(i.hash), |&pi| self.pieces[pi].body);
+            if is_body_part && !is_mod_anchor && !is_known_restricted {
+                continue;
+            }
+            let db = keep::item_db_status(i.hash);
+            let ours = self.kept.iter().find(|k| k.model == key && k.hash == i.hash);
+            let kept_style_matches = ours.is_none_or(|k| k.style == i.variant);
+            let can_keep = self.keep_like(key, i.hash, listed, owned).is_some();
+            if let Some(kind) = keep::classify_wardrobe_save_item(
+                i.hash,
+                kind_hash,
+                db,
+                listed.contains(&i.hash),
+                owned.contains(&i.hash),
+                is_mod_anchor,
+                can_keep,
+                kept_style_matches,
+            ) {
+                blockers.push(keep::SaveBlocker {
+                    item: i,
+                    kind,
+                    label: self.item_display_label(i.hash),
+                });
+            }
+        }
+        keep::SaveDiagnosis { blockers }
+    }
+
+    /// Strips any lingering unowned anti-reset anchors from `target` whenever `target` carries
+    /// real wearable clothing besides the anchor. Preserves an anchor that was NOT lingering in
+    /// `old` and NOT attached by AM (so intentionally browsing & equipping an accessory works).
+    fn auto_clear_lingering_anchors_on_target(
+        &mut self,
+        g: &Game<'_>,
+        who: ScriptHandle,
+        old: &[Item],
+        target: &mut Vec<Item>,
+    ) {
+        let Some(model) = g.ped_from_handle(who).and_then(|p| p.model().ok()) else { return };
+        if self.active_lead_slot(model).is_none() {
+            return;
+        }
+        let extra = self.attached_anchors_for(model.hash());
+        // Preserve an anchor accessory only if the player JUST added it deliberately (wasn't in `old`
+        // and wasn't attached by AM as an anti-reset anchor).
+        let preserve: Vec<u32> = target
+            .iter()
+            .map(|i| i.hash)
+            .filter(|&h| {
+                (anchor::is_known_mod_anchor(h) || extra.contains(&h))
+                    && !old.iter().any(|o| o.hash == h)
+                    && !extra.contains(&h)
+            })
+            .collect();
+        let owned = keep::owned();
+        let is_owned = |h: u32| {
+            if owned.is_empty() {
+                h != 0x71FA_0D78 && !extra.contains(&h)
+            } else {
+                owned.contains(&h)
+            }
+        };
+        if let Some((cleaned, stripped)) = anchor::strip_lingering_unowned_anchors(
+            target,
+            &extra,
+            &preserve,
+            |h| self.piece_kind_of(h),
+            |h| self.is_identity_hash(h),
+            is_owned,
+        ) {
+            *target = cleaned;
+            self.anchors.clear_attached(model.hash());
+            viper::log!(
+                "appearance: auto-cleared {} lingering unowned anchor(s) on clothed outfit ({:016X}): {:08X?}",
+                stripped.len(),
+                model.hash(),
+                stripped,
+            );
+        }
+    }
+
+    /// Auto-clears any lingering unowned anti-reset anchors (`0x71FA_0D78`, `0xBD78_0BCC`,
+    /// `0x3C0C_BB33`, `0x82F4_0164`, `0x2416_B112`, or AM's own unowned anchors) when entering
+    /// GTA VI's native Safehouse Wardrobe while wearing real clothing.
+    fn auto_clear_lingering_anchors_on_wardrobe_enter(&mut self, g: &Game<'_>) {
+        if self.menu_open || self.npc_swapping {
+            return;
+        }
+        let Ok(me) = g.player() else { return };
+        let Ok(who) = me.entity().handle() else { return };
+        let Ok(model) = me.model() else { return };
+        let Some(slot) = self.active_lead_slot(model) else { return };
+        let Ok(o) = Outfit::of(g, &me) else { return };
+        let live_items = o.items(g);
+        o.release(g);
+        if !fallback_guard::has_core_identity_pieces(&live_items, !self.pieces.is_empty(), |h| self.is_identity_hash(h)) {
+            return;
+        }
+        let extra = self.attached_anchors_for(model.hash());
+        let owned = keep::owned();
+        let is_owned = |h: u32| {
+            if owned.is_empty() {
+                h != 0x71FA_0D78 && !extra.contains(&h)
+            } else {
+                owned.contains(&h)
+            }
+        };
+        let Some((cleaned, stripped)) = anchor::strip_lingering_unowned_anchors(
+            &live_items,
+            &extra,
+            &[],
+            |h| self.piece_kind_of(h),
+            |h| self.is_identity_hash(h),
+            is_owned,
+        ) else {
+            return;
+        };
+        self.anchors.clear_attached(model.hash());
+        let ext_gen = fallback_guard::external_apply_gen();
+        let catalog_ready = !self.pieces.is_empty();
+        let mut wd = core::mem::take(&mut self.fallback_watchdog);
+        wd.note_deliberate_outfit_change(
+            slot,
+            model.hash(),
+            &cleaned,
+            catalog_ready,
+            ext_gen,
+            |h| self.piece_kind_of(h),
+            |h| self.is_identity_hash(h),
+        );
+        self.fallback_watchdog = wd;
+        viper::log!(
+            "wardrobe_native: auto-cleared {} lingering unowned anchor(s) on Wardrobe enter ({:016X}): {:08X?}",
+            stripped.len(),
+            model.hash(),
+            stripped,
+        );
+        let _ = self.change_from_restore_silent(
+            g,
+            who,
+            &live_items,
+            cleaned,
+            String::from("Cleared lingering anti-reset anchor"),
+            None,
+        );
+    }
+
+    fn diagnose_wardrobe_save_notify(&mut self, g: &Game<'_>) -> Result<()> {
+        let Some(key) = self.keeper(g) else { return Ok(()) };
+        let Ok(me) = g.player() else { return Ok(()) };
+        let Ok(model) = me.model() else { return Ok(()) };
+        let live_items = self.target_items(g)?;
+        let (listed, owned) = (keep::listed(key), keep::owned());
+        let diag = self.diagnose_wardrobe_save(key, model.hash(), &live_items, &listed, &owned);
+        if diag.is_clean() {
+            say(g, "No wardrobe save blockers found.");
+            return Ok(());
+        }
+        let mut sample = Vec::new();
+        for b in &diag.blockers {
+            let tag = match b.kind {
+                keep::SaveBlockerKind::AntiResetAnchor => "Anchor",
+                keep::SaveBlockerKind::UnownedSaveable => "Unowned",
+                keep::SaveBlockerKind::Restricted => "Restricted",
+                keep::SaveBlockerKind::NonSaveable => "Unsaveable",
+            };
+            viper::log!(
+                "wardrobe_save: blocker [{tag}] {} ({:08X}:{:08X})",
+                b.label,
+                b.item.hash,
+                b.item.variant
+            );
+            if sample.len() < 3 {
+                sample.push(format!("{} ({:08X})", b.label, b.item.hash));
+            }
+        }
+        let more = diag.total().saturating_sub(sample.len());
+        let list_txt = if more > 0 {
+            format!("{}, +{more}", sample.join(", "))
+        } else {
+            sample.join(", ")
+        };
+        let header = lang::tr(&format!("Wardrobe save blockers: {}", diag.total()));
+        let _ = g.notify(&format!("{header} - {list_txt}"));
+        Ok(())
+    }
+
+    /// One-click Wardrobe Save Fixer:
+    /// 1. Strips lingering unowned anti-reset anchors (`0x71FA_0D78`, `0xBD78_0BCC`, etc.).
+    /// 2. Grants/saves all saveable unowned pieces via `keep.rs` (`CInventory` + `wardrobe.txt`).
+    /// 3. Strips remaining restricted / non-saveable blockers (never forging invalid hashes into
+    ///    savegames and never dropping the ped below 1 wearable item).
+    fn fix_current_outfit_for_wardrobe_save(&mut self, g: &Game<'_>) -> Result<()> {
+        let _ = self.load(g);
+        let Ok(me) = g.player() else { return Ok(()) };
+        let Ok(who) = me.entity().handle() else { return Ok(()) };
+        let Ok(model) = me.model() else { return Ok(()) };
+        let key = fav_key_for(model, self.fav_lead_slot(model));
+        let live_items = Outfit::of(g, &me).map(|o| {
+            let items = o.items(g);
+            o.release(g);
+            items
+        })?;
+        let (listed, owned) = (keep::listed(key), keep::owned());
+        let diag = self.diagnose_wardrobe_save(key, model.hash(), &live_items, &listed, &owned);
+        if diag.is_clean() {
+            say(g, "Outfit is already ready to save in the wardrobe.");
+            return Ok(());
+        }
+        let plan = keep::plan_wardrobe_save_fix(
+            &live_items,
+            &diag.blockers,
+            |h| self.piece_kind_of(h),
+            |h| self.is_identity_hash(h),
+        );
+
+        let (mut saved, mut failed) = (0usize, 0usize);
+        for i in &plan.to_keep {
+            let Some(like) = self.keep_like(key, i.hash, &listed, &owned) else {
+                failed += 1;
+                continue;
+            };
+            let label = self.item_display_label(i.hash);
+            let k = keep::Kept { model: key, hash: i.hash, style: i.variant, like, label };
+            let r = keep::keep(&k);
+            viper::log!("wardrobe_save: keep {:08X} style {:08X} like {like:08X}: {r:?}", i.hash, i.variant);
+            if r.is_ok() && keep::put(&mut self.kept, k) {
+                saved += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        if saved > 0 {
+            self.write_kept(g);
+        }
+
+        let stripped_total =
+            plan.strip_anchors.len() + plan.strip_restricted.len() + plan.strip_non_saveable.len();
+        if let Some(cleaned) = plan.cleaned_items {
+            if !plan.strip_anchors.is_empty() {
+                self.anchors.clear_attached(model.hash());
+            }
+            if let Some(slot) = self.active_lead_slot(model) {
+                let ext_gen = fallback_guard::external_apply_gen();
+                let catalog_ready = !self.pieces.is_empty();
+                let mut wd = core::mem::take(&mut self.fallback_watchdog);
+                wd.note_deliberate_outfit_change(
+                    slot,
+                    model.hash(),
+                    &cleaned,
+                    catalog_ready,
+                    ext_gen,
+                    |h| self.piece_kind_of(h),
+                    |h| self.is_identity_hash(h),
+                );
+                self.fallback_watchdog = wd;
+            }
+            if wardrobe_native::is_in_wardrobe() {
+                self.native_preview_base = Some((who, cleaned.clone()));
+                self.native_committed = Some((model.hash(), cleaned.clone()));
+            }
+            let _ = self.change(
+                g,
+                who,
+                &live_items,
+                cleaned,
+                String::from("Fixed outfit for wardrobe save"),
+            );
+        }
+
+        viper::log!(
+            "wardrobe_save: fix done (saved={saved}, failed={failed}, anchors={}, restricted={}, non_saveable={}, kept_for_reset={})",
+            plan.strip_anchors.len(),
+            plan.strip_restricted.len(),
+            plan.strip_non_saveable.len(),
+            plan.kept_to_prevent_reset.len(),
+        );
+
+        if !plan.kept_to_prevent_reset.is_empty() {
+            say(g, "Put on at least one clothing item to remove the last restricted piece.");
+        } else if failed > 0 {
+            let _ = g.notify(&lang::tr(&format!("Not saved to the wardrobe: {failed}")));
+        } else {
+            let _ = g.notify(&lang::tr(&format!(
+                "Wardrobe save fixed: saved {saved}, removed {stripped_total}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn strip_single_wardrobe_blocker(&mut self, g: &Game<'_>, hash: u32) -> Result<()> {
+        let Ok(me) = g.player() else { return Ok(()) };
+        let Ok(who) = me.entity().handle() else { return Ok(()) };
+        let Ok(model) = me.model() else { return Ok(()) };
+        let live_items = Outfit::of(g, &me).map(|o| {
+            let items = o.items(g);
+            o.release(g);
+            items
+        })?;
+        let cleaned: Vec<Item> = live_items.iter().copied().filter(|i| i.hash != hash).collect();
+        if cleaned.len() == live_items.len() {
+            return Ok(());
+        }
+        if !anchor::has_anti_reset_item(&cleaned, |h| self.piece_kind_of(h), |h| self.is_identity_hash(h)) {
+            say(g, "Put on at least one clothing item to remove the last restricted piece.");
+            return Ok(());
+        }
+        if anchor::is_known_mod_anchor(hash)
+            || self.anchors.attached_for(model.hash()).is_some_and(|a| a.hash == hash)
+        {
+            self.anchors.clear_attached(model.hash());
+        }
+        if let Some(slot) = self.active_lead_slot(model) {
+            let ext_gen = fallback_guard::external_apply_gen();
+            let catalog_ready = !self.pieces.is_empty();
+            let mut wd = core::mem::take(&mut self.fallback_watchdog);
+            wd.note_deliberate_outfit_change(
+                slot,
+                model.hash(),
+                &cleaned,
+                catalog_ready,
+                ext_gen,
+                |h| self.piece_kind_of(h),
+                |h| self.is_identity_hash(h),
+            );
+            self.fallback_watchdog = wd;
+        }
+        let label = self.item_display_label(hash);
+        let _ = self.change(g, who, &live_items, cleaned, format!("Removed {label}"));
+        Ok(())
+    }
+
     fn keep_page_rows(&mut self, g: &Game<'_>) -> Result<Vec<Row>> {
         let Some(key) = self.keeper(g) else {
             self.keep_rows = alloc::vec![KeepRow::Nothing];
             return Ok(alloc::vec![Row::action("Only for your own character").description("The game keeps clothes for the character you play. Choose Current Player as the target.")]);
         };
         self.worn_rows(g)?;
+        let live_items = self.target_items(g).unwrap_or_else(|_| self.worn.clone());
+        let model_hash = g.player().ok().and_then(|p| p.model().ok()).map(|m| m.hash()).unwrap_or(key);
         let (listed, owned) = (keep::listed(key), keep::owned());
+        let diag = self.diagnose_wardrobe_save(key, model_hash, &live_items, &listed, &owned);
         let mut rows = Vec::new();
         let mut does = Vec::new();
+
+        // Top Wardrobe Save Fixer & Diagnostics rows
+        let fix_detail = if diag.is_clean() {
+            String::from("Ready")
+        } else {
+            format!("{} issues", diag.total())
+        };
+        rows.push(
+            Row::action("Fix current outfit for wardrobe save")
+                .detail(fix_detail)
+                .description("Strips lingering anchors, saves saveable pieces to the wardrobe, and removes restricted items so the outfit can be saved."),
+        );
+        does.push(KeepRow::FixOutfit);
+
+        let diag_detail = if diag.is_clean() {
+            String::from("None")
+        } else {
+            format!("{}", diag.total())
+        };
+        let diag_desc = if diag.is_clean() {
+            String::from("Current outfit can be saved in the wardrobe at home.")
+        } else {
+            format!(
+                "Anchors: {}, Unowned: {}, Restricted: {}, Unsaveable: {}",
+                diag.anchors(),
+                diag.unowned(),
+                diag.restricted(),
+                diag.non_saveable(),
+            )
+        };
+        rows.push(Row::action("Diagnose wardrobe save blockers").detail(diag_detail).description(diag_desc));
+        does.push(KeepRow::Diagnose);
+
         let mut loose = 0;
+        let mut shown_hashes: BTreeSet<u32> = BTreeSet::new();
+        let insert_all_at = rows.len();
         for &i in &self.worn {
+            shown_hashes.insert(i.hash);
             let label = self.pieces[self.by_hash[&i.hash]].label.clone();
             let ours = self.kept.iter().find(|k| k.model == key && k.hash == i.hash);
-            if owned.contains(&i.hash) && listed.contains(&i.hash) && ours.is_none_or(|k| k.style == i.variant) {
-                rows.push(match ours {
-                    Some(k) if k.like != k.hash => Row::action(label).detail("Saved").description("It hangs in the wardrobe at home. Choose it to take it out of there."),
-                    _ => Row::action(label).detail("Saved").description("It hangs in the wardrobe at home."),
-                });
-                does.push(if ours.is_some_and(|k| k.like != k.hash) { KeepRow::Out(i.hash) } else { KeepRow::Nothing });
-            } else if self.keep_like(key, i.hash, &listed, &owned).is_some() {
-                loose += 1;
-                rows.push(Row::action(label).detail("Not saved").description("Choose it to save it to the wardrobe at home."));
-                does.push(KeepRow::Save(i));
-            } else {
-                rows.push(Row::action(label).detail("Can't be saved").description("The game's wardrobe has no place for things of this kind."));
-                does.push(KeepRow::Nothing);
+            let blocker = diag.blockers.iter().find(|b| b.item.hash == i.hash).map(|b| b.kind);
+            match blocker {
+                Some(keep::SaveBlockerKind::AntiResetAnchor) => {
+                    rows.push(
+                        Row::action(label)
+                            .detail("Anchor")
+                            .description(format!("Lingering anti-reset anchor ({:08X}) blocks wardrobe save. Choose to remove it.", i.hash)),
+                    );
+                    does.push(KeepRow::Strip(i.hash));
+                }
+                Some(keep::SaveBlockerKind::Restricted) => {
+                    rows.push(
+                        Row::action(label)
+                            .detail("Restricted")
+                            .description(format!("Restricted item ({:08X}) can't be saved in the wardrobe. Choose to remove it.", i.hash)),
+                    );
+                    does.push(KeepRow::Strip(i.hash));
+                }
+                Some(keep::SaveBlockerKind::NonSaveable) => {
+                    rows.push(
+                        Row::action(label)
+                            .detail("Can't be saved")
+                            .description("The game's wardrobe has no place for things of this kind. Choose to remove it."),
+                    );
+                    does.push(KeepRow::Strip(i.hash));
+                }
+                Some(keep::SaveBlockerKind::UnownedSaveable) => {
+                    loose += 1;
+                    rows.push(Row::action(label).detail("Not saved").description("Choose it to save it to the wardrobe at home."));
+                    does.push(KeepRow::Save(i));
+                }
+                None => {
+                    rows.push(match ours {
+                        Some(k) if k.like != k.hash => Row::action(label).detail("Saved").description("It hangs in the wardrobe at home. Choose it to take it out of there."),
+                        _ => Row::action(label).detail("Saved").description("It hangs in the wardrobe at home."),
+                    });
+                    does.push(if ours.is_some_and(|k| k.like != k.hash) { KeepRow::Out(i.hash) } else { KeepRow::Nothing });
+                }
+            }
+        }
+        // Also surface any unindexed blocker (e.g. restricted activity hash or unindexed anchor).
+        for b in &diag.blockers {
+            if !shown_hashes.insert(b.item.hash) {
+                continue;
+            }
+            match b.kind {
+                keep::SaveBlockerKind::AntiResetAnchor => {
+                    rows.push(
+                        Row::action(b.label.clone())
+                            .detail("Anchor")
+                            .description(format!("Lingering anti-reset anchor ({:08X}) blocks wardrobe save. Choose to remove it.", b.item.hash)),
+                    );
+                    does.push(KeepRow::Strip(b.item.hash));
+                }
+                keep::SaveBlockerKind::Restricted => {
+                    rows.push(
+                        Row::action(b.label.clone())
+                            .detail("Restricted")
+                            .description(format!("Restricted item ({:08X}) can't be saved in the wardrobe. Choose to remove it.", b.item.hash)),
+                    );
+                    does.push(KeepRow::Strip(b.item.hash));
+                }
+                keep::SaveBlockerKind::NonSaveable => {
+                    rows.push(
+                        Row::action(b.label.clone())
+                            .detail("Can't be saved")
+                            .description("The game's wardrobe has no place for things of this kind. Choose to remove it."),
+                    );
+                    does.push(KeepRow::Strip(b.item.hash));
+                }
+                keep::SaveBlockerKind::UnownedSaveable => {
+                    loose += 1;
+                    rows.push(Row::action(b.label.clone()).detail("Not saved").description("Choose it to save it to the wardrobe at home."));
+                    does.push(KeepRow::Save(b.item));
+                }
             }
         }
         for k in self.kept.iter().filter(|k| k.model == key && k.like != k.hash && !self.worn.iter().any(|i| i.hash == k.hash)) {
@@ -3691,12 +4207,11 @@ impl Wardrobe {
             does.push(KeepRow::Out(k.hash));
         }
         if loose > 0 {
-            rows.insert(0, Row::action("Save everything worn").detail(format!("{loose}")).description("Saves all clothes this character wears to the wardrobe at home."));
-            does.insert(0, KeepRow::All);
-        }
-        if rows.is_empty() {
-            rows.push(Row::action("Nothing is worn"));
-            does.push(KeepRow::Nothing);
+            rows.insert(
+                insert_all_at,
+                Row::action("Save everything worn").detail(format!("{loose}")).description("Saves all clothes this character wears to the wardrobe at home."),
+            );
+            does.insert(insert_all_at, KeepRow::All);
         }
         self.keep_rows = does;
         Ok(rows)
@@ -3705,6 +4220,18 @@ impl Wardrobe {
     fn keep_chosen(&mut self, g: &Game<'_>, row: usize) -> Result<()> {
         let Some(key) = self.keeper(g) else { return Ok(()) };
         let what = match self.keep_rows.get(row) {
+            Some(KeepRow::FixOutfit) => {
+                self.fix_current_outfit_for_wardrobe_save(g)?;
+                return Ok(());
+            }
+            Some(KeepRow::Diagnose) => {
+                self.diagnose_wardrobe_save_notify(g)?;
+                return Ok(());
+            }
+            Some(&KeepRow::Strip(hash)) => {
+                self.strip_single_wardrobe_blocker(g, hash)?;
+                return Ok(());
+            }
             Some(KeepRow::All) => self.keep_rows.iter().filter_map(|r| if let KeepRow::Save(i) = r { Some(*i) } else { None }).collect(),
             Some(&KeepRow::Save(i)) => alloc::vec![i],
             Some(&KeepRow::Out(hash)) => {
@@ -3720,7 +4247,7 @@ impl Wardrobe {
         let (mut saved, mut failed) = (0, 0);
         for i in what {
             let Some(like) = self.keep_like(key, i.hash, &listed, &owned) else { continue };
-            let label = self.pieces[self.by_hash[&i.hash]].label.clone();
+            let label = self.item_display_label(i.hash);
             let k = keep::Kept { model: key, hash: i.hash, style: i.variant, like, label };
             let r = keep::keep(&k);
             viper::log!("keep: {:08X} style {:08X} like {like:08X}: {r:?}", i.hash, i.variant);
@@ -4420,13 +4947,18 @@ impl Wardrobe {
         record_hair: bool,
         silent: bool,
     ) -> bool {
+        self.auto_clear_lingering_anchors_on_target(g, who, old, &mut items);
         if record_hair {
             self.record_body_hair_edit(g, who, old, &items);
             self.record_live_profile_edit(g, who, &items);
         }
         self.remember(who, old);
         self.observe_anchor_for_handle(g, who, old);
-        let _ = self.ensure_anchor_on_target(g, who, old, &mut items);
+        if let Some(attached) = self.ensure_anchor_on_target(g, who, old, &mut items) {
+            if let Some(model) = g.ped_from_handle(who).and_then(|p| p.model().ok()) {
+                self.anchors.record_attached(model.hash(), attached);
+            }
+        }
         self.forget_next(g);
         self.preview = None;
         self.sync_vi_body_external_edit_gate();
@@ -9298,9 +9830,12 @@ impl Wardrobe {
             }
         }
 
-        // 11. Worn Variants & Tools (always present: CBBE cleanup, Shave, worn variant cycling, Restore).
+        // 11. Worn Variants & Tools (always present: Wardrobe Save Fixer, CBBE cleanup, Shave, worn variant cycling, Restore).
         {
             let mut entries = Vec::new();
+            entries.push(wardrobe_native::NativeEntry::FixWardrobeSave {
+                label: String::from("Wardrobe: Fix Current Outfit for Save"),
+            });
             if cbbe_yielding {
                 entries.push(wardrobe_native::NativeEntry::ClearBodyShapeMorphs {
                     label: String::from("CBBE: Clear Old Body Shape Morphs"),
@@ -9652,6 +10187,7 @@ impl Wardrobe {
                     self.native_jiggle_preview = None;
                     self.native_face_preview = None;
                     let _ = self.load(g);
+                    self.auto_clear_lingering_anchors_on_wardrobe_enter(g);
                     self.sync_native_wardrobe(g);
                     // Sync saved shaved/custom body & genital hair + custom scales ONCE onto both
                     // `player_ped` and the newly spawned Wardrobe preview/clone ped.
@@ -9659,6 +10195,7 @@ impl Wardrobe {
                     g.after(350, move |g| {
                         if let Some(t) = this1.upgrade() {
                             if let Ok(mut w) = t.try_borrow_mut() {
+                                w.auto_clear_lingering_anchors_on_wardrobe_enter(g);
                                 w.apply_wardrobe_open_hair_once(g);
                                 w.tick_live_heights(g);
                             }
@@ -10005,6 +10542,11 @@ impl Wardrobe {
                         wardrobe_native::NativeEntry::ShaveBodyHair { .. } => {
                             if commit {
                                 self.shave_body_and_genital_hair(g);
+                            }
+                        }
+                        wardrobe_native::NativeEntry::FixWardrobeSave { .. } => {
+                            if commit {
+                                let _ = self.fix_current_outfit_for_wardrobe_save(g);
                             }
                         }
                         wardrobe_native::NativeEntry::CyclePieceVariant { hash, .. } => {

@@ -1301,3 +1301,25 @@ Nothing is worn	입은 것이 없음
 Not saved to the wardrobe: {#}	옷장에 저장하지 못함: {#}
 Saved to the wardrobe: {#}	옷장에 저장함: {#}
 Clothes that aren't saved: {#}. To keep them: Clothes > Save to the wardrobe.	저장하지 않은 옷: {#}. 보관하려면: 옷 > 옷장에 저장.
+Fix current outfit for wardrobe save	옷장 저장용으로 현재 복장 수정
+Ready	준비됨
+{#} issues	문제 {#}개
+Strips lingering anchors, saves saveable pieces to the wardrobe, and removes restricted items so the outfit can be saved.	남은 앵커를 제거하고 저장 가능한 옷을 옷장에 저장하며 제한 항목을 제거합니다.
+Diagnose wardrobe save blockers	옷장 저장 방해 항목 확인
+None	없음
+Current outfit can be saved in the wardrobe at home.	현재 복장은 집의 옷장에 저장할 수 있습니다.
+Anchors: {#}, Unowned: {#}, Restricted: {#}, Unsaveable: {#}	앵커: {#}, 미저장: {#}, 제한: {#}, 저장 불가: {#}
+Anchor	앵커
+Lingering anti-reset anchor ({id}) blocks wardrobe save. Choose to remove it.	남은 앵커({id})가 옷장 저장을 막고 있습니다. 선택하여 제거하세요.
+Restricted	제한
+Restricted item ({id}) can't be saved in the wardrobe. Choose to remove it.	제한 항목({id})은 옷장에 저장할 수 없습니다. 선택하여 제거하세요.
+The game's wardrobe has no place for things of this kind. Choose to remove it.	게임 옷장에는 이런 종류의 물건을 둘 자리가 없습니다. 선택하여 제거하세요.
+No wardrobe save blockers found.	옷장 저장을 막는 항목이 없습니다.
+Wardrobe save blockers: {#}	옷장 저장 방해 항목: {#}
+Outfit is already ready to save in the wardrobe.	현재 복장은 이미 옷장에 저장할 수 있습니다.
+Put on at least one clothing item to remove the last restricted piece.	마지막 제한 항목을 제거하려면 옷을 하나 이상 입으세요.
+Wardrobe save fixed: saved {#}, removed {#}	복장 수정 완료: 저장 {#}, 제거 {#}
+Wardrobe: Fix Current Outfit for Save	옷장: 저장용으로 현재 복장 수정
+Cleared lingering anti-reset anchor	남은 앵커 제거됨
+Fixed outfit for wardrobe save	옷장 저장용으로 복장 수정됨
+Removed {label}	제거됨: {label}

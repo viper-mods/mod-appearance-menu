@@ -1301,3 +1301,25 @@ Nothing is worn	Rien n'est porté
 Not saved to the wardrobe: {#}	Non rangés dans la garde-robe : {#}
 Saved to the wardrobe: {#}	Rangés dans la garde-robe : {#}
 Clothes that aren't saved: {#}. To keep them: Clothes > Save to the wardrobe.	Vêtements non gardés : {#}. Pour les garder : Vêtements > Ranger dans la garde-robe.
+Fix current outfit for wardrobe save	Corriger la tenue pour la garde-robe
+Ready	Prêt
+{#} issues	{#} problèmes
+Strips lingering anchors, saves saveable pieces to the wardrobe, and removes restricted items so the outfit can be saved.	Retire les ancres restantes, enregistre les pièces possibles dans la garde-robe et retire les éléments restreints pour sauvegarder la tenue.
+Diagnose wardrobe save blockers	Vérifier les blocages de sauvegarde
+None	Aucun
+Current outfit can be saved in the wardrobe at home.	La tenue actuelle peut être enregistrée dans la garde-robe.
+Anchors: {#}, Unowned: {#}, Restricted: {#}, Unsaveable: {#}	Ancres : {#}, Non possédés : {#}, Restreints : {#}, Non enregistrables : {#}
+Anchor	Ancre
+Lingering anti-reset anchor ({id}) blocks wardrobe save. Choose to remove it.	L'ancre ({id}) bloque la sauvegarde dans la garde-robe. Sélectionnez pour la retirer.
+Restricted	Restreint
+Restricted item ({id}) can't be saved in the wardrobe. Choose to remove it.	L'élément restreint ({id}) ne peut pas être enregistré. Sélectionnez pour le retirer.
+The game's wardrobe has no place for things of this kind. Choose to remove it.	La garde-robe du jeu n'a pas de place pour ce type d'objet. Sélectionnez pour le retirer.
+No wardrobe save blockers found.	Aucun blocage de sauvegarde trouvé.
+Wardrobe save blockers: {#}	Blocages de sauvegarde : {#}
+Outfit is already ready to save in the wardrobe.	La tenue est déjà prête à être enregistrée dans la garde-robe.
+Put on at least one clothing item to remove the last restricted piece.	Mettez au moins un vêtement pour retirer la dernière pièce restreinte.
+Wardrobe save fixed: saved {#}, removed {#}	Tenue corrigée : enregistrés {#}, retirés {#}
+Wardrobe: Fix Current Outfit for Save	Garde-robe : Corriger la tenue
+Cleared lingering anti-reset anchor	Ancre restante retirée
+Fixed outfit for wardrobe save	Tenue corrigée pour la garde-robe
+Removed {label}	Retiré : {label}

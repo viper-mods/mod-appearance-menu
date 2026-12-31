@@ -1301,3 +1301,25 @@ Nothing is worn	何も着ていません
 Not saved to the wardrobe: {#}	ワードローブに保存できなかった数：{#}
 Saved to the wardrobe: {#}	ワードローブに保存した数：{#}
 Clothes that aren't saved: {#}. To keep them: Clothes > Save to the wardrobe.	未保存の服：{#}。残すには：服 > ワードローブに保存。
+Fix current outfit for wardrobe save	今の服装をワードローブ保存用に調整
+Ready	準備完了
+{#} issues	{#} 件
+Strips lingering anchors, saves saveable pieces to the wardrobe, and removes restricted items so the outfit can be saved.	残ったアンカーを外し、保存できる服をワードローブに保存して、制限アイテムを外します。
+Diagnose wardrobe save blockers	ワードローブ保存できない項目を確認
+None	なし
+Current outfit can be saved in the wardrobe at home.	今の服装は自宅のワードローブに保存できます。
+Anchors: {#}, Unowned: {#}, Restricted: {#}, Unsaveable: {#}	アンカー：{#}、未保存：{#}、制限：{#}、保存不可：{#}
+Anchor	アンカー
+Lingering anti-reset anchor ({id}) blocks wardrobe save. Choose to remove it.	残ったアンカー（{id}）があるとワードローブに保存できません。選ぶと外します。
+Restricted	制限
+Restricted item ({id}) can't be saved in the wardrobe. Choose to remove it.	制限アイテム（{id}）はワードローブに保存できません。選ぶと外します。
+The game's wardrobe has no place for things of this kind. Choose to remove it.	ゲームのワードローブにはこの種類の物の場所がありません。選ぶと外します。
+No wardrobe save blockers found.	保存できない項目はありません。
+Wardrobe save blockers: {#}	ワードローブ保存できない項目：{#}
+Outfit is already ready to save in the wardrobe.	この服装はすでにワードローブに保存できます。
+Put on at least one clothing item to remove the last restricted piece.	最後の制限アイテムを外すには服を1つ以上着てください。
+Wardrobe save fixed: saved {#}, removed {#}	保存用に調整：保存 {#}、解除 {#}
+Wardrobe: Fix Current Outfit for Save	ワードローブ：今の服装を保存用に調整
+Cleared lingering anti-reset anchor	残ったアンカーを外しました
+Fixed outfit for wardrobe save	今の服装をワードローブ保存用に調整しました
+Removed {label}	外しました：{label}

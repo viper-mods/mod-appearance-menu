@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.1.5-beta.1
+
+- **Native Safehouse Wardrobe Save Fixer & Lingering Anchor Auto-Clear (`src/anchor.rs`, `src/keep.rs`, `src/wardrobe_native.rs`, `src/lib.rs`)**:
+  - **Auto-clears lingering unowned anti-reset anchors** (`0x71FA_0D78` Lucia's restricted story prison anklet, `0x2416_B112`, `0xBD78_0BCC`, `0x3C0C_BB33`, `0x82F4_0164`, and any dynamically attached unowned Appearance Menu anchor) automatically whenever real clothes are equipped or when entering GTA VI's native Safehouse Wardrobe, without disturbing owned `CInventory` accessories or bare 0-clothing anti-reset protection (`fallback_guard` never fights or re-attaches anchors while real clothes are worn).
+  - **Added `Fix current outfit for wardrobe save` + `Diagnose wardrobe save blockers`** in `Clothes > Save to the wardrobe` (and `Wardrobe: Fix Current Outfit for Save` inside the native Safehouse Wardrobe `Appearance Menu > Worn Variants & Tools` tab):
+    1. Strips lingering unowned anti-reset anchors.
+    2. Grants/saves all saveable worn clothing pieces cleanly via `keep.rs` (`CInventory` + `wardrobe.txt`, never copying restricted `CItemInfo` templates).
+    3. Detects (`CItemInfo + 0x18` bit 0, shower towel `0x93D8_D754`, bathrobe `0xE3C0_7CEB`, sleepwear `0x7332_AB2E`/`0x6575_0FB3`, workout `0x5A9A_00A4`, activity swimwear `0x84E5_08BA`, armor, and unsaveable non-catalog items) and strips or individually lets the player remove remaining restricted/unsaveable blockers — 100% savegame-safe (never forges un-kept hashes into savegames and never drops a ped below 1 wearable item).
+
 ## v2.1.4
 
 - **Fixed AM presets & Body Only persistence wiping in-game tattoos (`src/lib.rs`, `src/presets.rs`)**:
