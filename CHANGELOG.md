@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.1.5-beta.2
+
+- **Synced verified GTA VI `1.0.2.1` IDA Wardrobe Save Fixer fixes (`src/keep.rs`, `src/lib.rs`)**:
+  - Updated `keep::item_db_status` to check `CItemInfo + 0x18` bits 0 & 3 (`CITEM_RESTRICTED_MASK = 0x9`, IDA `sub_14333A450`: `(flags & 8) == 0 && (flags & 1) == 0`) instead of bit 0 alone.
+  - Updated `keep::owned()` and `keep::Watch` to require `CInventoryItem + 0x18` `count > 0` (IDA `SET_COUNT = 0x142EBB700`) so depleted `count == 0` inventory rows are never falsely treated as owned, and restored `count = 1` in `keep::give` when a matching row has `count <= 0`.
+  - Added `UnlockManager` story-lock verification (`0x0150_03E0` with `a3 = 0` + `0x044D_2510` bit 4 `visible` + `0x0150_0390` bit 2 `unlocked`) so story-locked vanilla items are classified as `Restricted` and stripped cleanly instead of stuck on the ped.
+  - Replaced the `pieces[pi].body` skip in `diagnose_wardrobe_save` with the complete GTA VI `1.0.2.1` wearable classifier (`keep::is_wardrobe_wearable_item`), ensuring Armor, Piercings, Wigs, Hair Accessories, Grills, Activity Outfits, Jason's/Lucia's shower towels (`0x4A19_048D` / `0xAFFE_B862`), and restricted/locked `CItemDatabase` rows are never skipped while anatomical body/hair/tattoos and RAGE9 drape presets remain untouched.
+  - Added deferred post-Wardrobe toast delivery (`deferred_wardrobe_toast`, flushing immediately once `SHOP_MENU` closes), live native-Wardrobe row label feedback, and full per-item `viper.log` audit traces on Fix & Diagnose.
+
 ## v2.1.5-beta.1
 
 - **Native Safehouse Wardrobe Save Fixer & Lingering Anchor Auto-Clear (`src/anchor.rs`, `src/keep.rs`, `src/wardrobe_native.rs`, `src/lib.rs`)**:

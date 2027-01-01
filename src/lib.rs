@@ -339,6 +339,7 @@ fn register(m: &mut Mod) {
                 if wardrobe_native::has_pending() {
                     w.tick_native_wardrobe(g);
                 }
+                w.flush_deferred_wardrobe_toast(g);
             }
             Ok(Flow::Continue)
         });
@@ -1248,6 +1249,9 @@ struct Wardrobe {
     keep_rows: Vec<KeepRow>,
     /// Pieces the player was already told about.
     keep_told: BTreeSet<u32>,
+    /// Deferred Wardrobe Save Fixer notification queued while `SHOP_MENU` (Safehouse Wardrobe)
+    /// suppresses GTA VI's native HUD toasts, flushed on the first tick after exiting Wardrobe.
+    deferred_wardrobe_toast: Option<String>,
     /// The preset "Current preset" opens.
     current_path: Option<String>,
     /// Per-character starred parts (`mods/viper_appearance_menu/favorites.txt`).
@@ -3636,9 +3640,12 @@ impl Wardrobe {
 
     /// The piece of the game that shows where a piece belongs in the wardrobe: itself, or the most alike.
     fn keep_like(&self, model: u64, hash: u32, listed: &BTreeSet<u32>, owned: &BTreeSet<u32>) -> Option<u32> {
+        let db = keep::item_db_status(hash);
         if keep::is_restricted_activity_hash(hash)
             || self.piece_kind_of(hash).is_some_and(keep::is_restricted_kind)
-            || keep::item_db_status(hash).restricted_flag
+            || db.item_db_kind.is_some_and(keep::is_restricted_kind)
+            || db.restricted_flag
+            || !db.unlocked
         {
             return None;
         }
@@ -3649,10 +3656,14 @@ impl Wardrobe {
         listed
             .iter()
             .filter(|&&h| {
-                h != hash
-                    && !self.kept.iter().any(|k| k.model == model && k.hash == h && k.like != h)
-                    && !keep::is_restricted_activity_hash(h)
-                    && !keep::item_db_status(h).restricted_flag
+                if h == hash
+                    || self.kept.iter().any(|k| k.model == model && k.hash == h && k.like != h)
+                    || keep::is_restricted_activity_hash(h)
+                {
+                    return false;
+                }
+                let h_db = keep::item_db_status(h);
+                !h_db.restricted_flag && h_db.unlocked && !h_db.item_db_kind.is_some_and(keep::is_restricted_kind)
             })
             .filter_map(|h| Some((*h, &self.pieces[*self.by_hash.get(h)?])))
             .filter_map(|(h, q)| {
@@ -3701,6 +3712,7 @@ impl Wardrobe {
             0x71FA_0D78 => String::from("Prison anklet"),
             0xBD78_0BCC => String::from("Bangle bracelet"),
             0x3C0C_BB33 | 0x82F4_0164 | 0x2416_B112 => String::from("Anchor ring"),
+            0x4A19_048D | 0xAFFE_B862 => String::from("Shower towel"),
             0xE3C0_7CEB => String::from("Bathrobe"),
             0x7332_AB2E | 0x6575_0FB3 => String::from("Sleepwear"),
             0x5A9A_00A4 => String::from("Workout outfit"),
@@ -3709,8 +3721,70 @@ impl Wardrobe {
         }
     }
 
+    /// Sends a Wardrobe Save Fixer notification immediately when outside `SHOP_MENU`, or queues it
+    /// to flush on the very first tick after exiting Safehouse Wardrobe (since GTA VI suppresses
+    /// HUD toasts while `SHOP_MENU` is open).
+    fn notify_wardrobe_save(&mut self, g: &Game<'_>, translated: String) {
+        viper::log!("wardrobe_save: notify -> {translated}");
+        if wardrobe_native::is_in_wardrobe() {
+            self.deferred_wardrobe_toast = Some(translated);
+        } else {
+            let _ = g.notify(&translated);
+        }
+    }
+
+    /// Flushes any deferred post-Wardrobe toast on the first tick once `SHOP_MENU` closes.
+    pub(crate) fn flush_deferred_wardrobe_toast(&mut self, g: &Game<'_>) {
+        if wardrobe_native::is_in_wardrobe() {
+            return;
+        }
+        if let Some(msg) = self.deferred_wardrobe_toast.take() {
+            let _ = g.notify(&msg);
+        }
+    }
+
+    fn log_wardrobe_save_audit(model_hash: u64, diag: &keep::SaveDiagnosis) {
+        viper::log!(
+            "wardrobe_save: audit model={model_hash:016X} items={} blockers={} (anchors={}, unowned={}, restricted={}, non_saveable={})",
+            diag.audit.len(),
+            diag.total(),
+            diag.anchors(),
+            diag.unowned(),
+            diag.restricted(),
+            diag.non_saveable(),
+        );
+        for a in &diag.audit {
+            let kind_u32 = a.piece_kind.unwrap_or(0);
+            let db_kind_u32 = a.db.item_db_kind.unwrap_or(0);
+            let state = match a.blocker {
+                Some(keep::SaveBlockerKind::AntiResetAnchor) => "BLOCK:Anchor",
+                Some(keep::SaveBlockerKind::UnownedSaveable) => "BLOCK:Unowned",
+                Some(keep::SaveBlockerKind::Restricted) => "BLOCK:Restricted",
+                Some(keep::SaveBlockerKind::NonSaveable) => "BLOCK:Unsaveable",
+                None if a.wearable => "OK:Wearable",
+                None => "SKIP:Identity",
+            };
+            viper::log!(
+                "wardrobe_save:   [{state}] {:08X}:{:08X} kind={kind_u32:08X} db_kind={db_kind_u32:08X} in_db={} flags={:#x} unlocked={} listed={} owned={} '{}'",
+                a.item.hash,
+                a.item.variant,
+                a.db.has_row,
+                a.db.raw_flags,
+                a.db.unlocked,
+                a.listed,
+                a.owned,
+                a.label,
+            );
+        }
+    }
+
     /// Diagnoses every currently worn item that would cause GTA VI's native Safehouse Wardrobe to
     /// refuse saving (`"Current outfit can't be saved"` / `"Restricted ~1~ can't be saved"`).
+    ///
+    /// Uses [`keep::is_wardrobe_wearable_item`] so Armor, Piercings, Wigs, Hair Accessories,
+    /// Grills, Activity Outfits, Jason's/Lucia's shower towels, and restricted/locked
+    /// `CItemDatabase` rows are NEVER skipped, while anatomical body/hair/tattoos and RAGE9 drape
+    /// presets stay untouched.
     fn diagnose_wardrobe_save(
         &self,
         key: u64,
@@ -3726,43 +3800,69 @@ impl Wardrobe {
             }
         }
         let mut blockers = Vec::new();
+        let mut audit = Vec::with_capacity(live_items.len());
         for &i in live_items {
             if i.hash == 0 {
                 continue;
             }
             let kind_hash = self.piece_kind_of(i.hash);
             let is_mod_anchor = anchor::is_known_mod_anchor(i.hash) || extra.contains(&i.hash);
-            let is_known_restricted = keep::is_restricted_activity_hash(i.hash)
-                || kind_hash.is_some_and(keep::is_restricted_kind);
-            let is_body_part = self
-                .by_hash
-                .get(&i.hash)
-                .map_or_else(|| self.is_identity_hash(i.hash), |&pi| self.pieces[pi].body);
-            if is_body_part && !is_mod_anchor && !is_known_restricted {
-                continue;
-            }
+            let is_listed = listed.contains(&i.hash);
+            let is_owned = owned.contains(&i.hash);
             let db = keep::item_db_status(i.hash);
-            let ours = self.kept.iter().find(|k| k.model == key && k.hash == i.hash);
-            let kept_style_matches = ours.is_none_or(|k| k.style == i.variant);
-            let can_keep = self.keep_like(key, i.hash, listed, owned).is_some();
-            if let Some(kind) = keep::classify_wardrobe_save_item(
+            let wearable = keep::is_wardrobe_wearable_item(
                 i.hash,
                 kind_hash,
                 db,
-                listed.contains(&i.hash),
-                owned.contains(&i.hash),
+                is_listed,
+                is_mod_anchor,
+            );
+            let label = self.item_display_label(i.hash);
+            if !wearable {
+                audit.push(keep::SaveAuditItem {
+                    item: i,
+                    piece_kind: kind_hash,
+                    db,
+                    listed: is_listed,
+                    owned: is_owned,
+                    wearable: false,
+                    blocker: None,
+                    label,
+                });
+                continue;
+            }
+            let ours = self.kept.iter().find(|k| k.model == key && k.hash == i.hash);
+            let kept_style_matches = ours.is_none_or(|k| k.style == i.variant);
+            let can_keep = self.keep_like(key, i.hash, listed, owned).is_some();
+            let blocker = keep::classify_wardrobe_save_item(
+                i.hash,
+                kind_hash,
+                db,
+                is_listed,
+                is_owned,
                 is_mod_anchor,
                 can_keep,
                 kept_style_matches,
-            ) {
+            );
+            if let Some(kind) = blocker {
                 blockers.push(keep::SaveBlocker {
                     item: i,
                     kind,
-                    label: self.item_display_label(i.hash),
+                    label: label.clone(),
                 });
             }
+            audit.push(keep::SaveAuditItem {
+                item: i,
+                piece_kind: kind_hash,
+                db,
+                listed: is_listed,
+                owned: is_owned,
+                wearable: true,
+                blocker,
+                label,
+            });
         }
-        keep::SaveDiagnosis { blockers }
+        keep::SaveDiagnosis { blockers, audit }
     }
 
     /// Strips any lingering unowned anti-reset anchors from `target` whenever `target` carries
@@ -3891,24 +3991,13 @@ impl Wardrobe {
         let live_items = self.target_items(g)?;
         let (listed, owned) = (keep::listed(key), keep::owned());
         let diag = self.diagnose_wardrobe_save(key, model.hash(), &live_items, &listed, &owned);
+        Self::log_wardrobe_save_audit(model.hash(), &diag);
         if diag.is_clean() {
-            say(g, "No wardrobe save blockers found.");
+            self.notify_wardrobe_save(g, lang::tr("No wardrobe save blockers found."));
             return Ok(());
         }
         let mut sample = Vec::new();
         for b in &diag.blockers {
-            let tag = match b.kind {
-                keep::SaveBlockerKind::AntiResetAnchor => "Anchor",
-                keep::SaveBlockerKind::UnownedSaveable => "Unowned",
-                keep::SaveBlockerKind::Restricted => "Restricted",
-                keep::SaveBlockerKind::NonSaveable => "Unsaveable",
-            };
-            viper::log!(
-                "wardrobe_save: blocker [{tag}] {} ({:08X}:{:08X})",
-                b.label,
-                b.item.hash,
-                b.item.variant
-            );
             if sample.len() < 3 {
                 sample.push(format!("{} ({:08X})", b.label, b.item.hash));
             }
@@ -3920,20 +4009,23 @@ impl Wardrobe {
             sample.join(", ")
         };
         let header = lang::tr(&format!("Wardrobe save blockers: {}", diag.total()));
-        let _ = g.notify(&format!("{header} - {list_txt}"));
+        self.notify_wardrobe_save(g, format!("{header} - {list_txt}"));
         Ok(())
     }
 
     /// One-click Wardrobe Save Fixer:
     /// 1. Strips lingering unowned anti-reset anchors (`0x71FA_0D78`, `0xBD78_0BCC`, etc.).
-    /// 2. Grants/saves all saveable unowned pieces via `keep.rs` (`CInventory` + `wardrobe.txt`).
-    /// 3. Strips remaining restricted / non-saveable blockers (never forging invalid hashes into
-    ///    savegames and never dropping the ped below 1 wearable item).
-    fn fix_current_outfit_for_wardrobe_save(&mut self, g: &Game<'_>) -> Result<()> {
+    /// 2. Grants/saves all saveable unowned pieces via `keep.rs` (`CInventory` + `wardrobe.txt`,
+    ///    restoring `count = 1` on depleted `count == 0` rows).
+    /// 3. Strips remaining restricted / story-locked / armor / shower-towel / non-saveable blockers
+    ///    (never forging invalid hashes into savegames and never dropping the ped below 1 wearable).
+    ///
+    /// Returns a concise translated summary string for live native-Wardrobe row feedback.
+    fn fix_current_outfit_for_wardrobe_save(&mut self, g: &Game<'_>) -> Result<String> {
         let _ = self.load(g);
-        let Ok(me) = g.player() else { return Ok(()) };
-        let Ok(who) = me.entity().handle() else { return Ok(()) };
-        let Ok(model) = me.model() else { return Ok(()) };
+        let Ok(me) = g.player() else { return Ok(String::new()) };
+        let Ok(who) = me.entity().handle() else { return Ok(String::new()) };
+        let Ok(model) = me.model() else { return Ok(String::new()) };
         let key = fav_key_for(model, self.fav_lead_slot(model));
         let live_items = Outfit::of(g, &me).map(|o| {
             let items = o.items(g);
@@ -3942,9 +4034,11 @@ impl Wardrobe {
         })?;
         let (listed, owned) = (keep::listed(key), keep::owned());
         let diag = self.diagnose_wardrobe_save(key, model.hash(), &live_items, &listed, &owned);
+        Self::log_wardrobe_save_audit(model.hash(), &diag);
         if diag.is_clean() {
-            say(g, "Outfit is already ready to save in the wardrobe.");
-            return Ok(());
+            let msg = lang::tr("Outfit is already ready to save in the wardrobe.");
+            self.notify_wardrobe_save(g, msg.clone());
+            return Ok(msg);
         }
         let plan = keep::plan_wardrobe_save_fix(
             &live_items,
@@ -4015,16 +4109,17 @@ impl Wardrobe {
             plan.kept_to_prevent_reset.len(),
         );
 
-        if !plan.kept_to_prevent_reset.is_empty() {
-            say(g, "Put on at least one clothing item to remove the last restricted piece.");
+        let summary = if !plan.kept_to_prevent_reset.is_empty() {
+            lang::tr("Put on at least one clothing item to remove the last restricted piece.")
         } else if failed > 0 {
-            let _ = g.notify(&lang::tr(&format!("Not saved to the wardrobe: {failed}")));
+            lang::tr(&format!("Not saved to the wardrobe: {failed}"))
         } else {
-            let _ = g.notify(&lang::tr(&format!(
+            lang::tr(&format!(
                 "Wardrobe save fixed: saved {saved}, removed {stripped_total}"
-            )));
-        }
-        Ok(())
+            ))
+        };
+        self.notify_wardrobe_save(g, summary.clone());
+        Ok(summary)
     }
 
     fn strip_single_wardrobe_blocker(&mut self, g: &Game<'_>, hash: u32) -> Result<()> {
@@ -10546,7 +10641,15 @@ impl Wardrobe {
                         }
                         wardrobe_native::NativeEntry::FixWardrobeSave { .. } => {
                             if commit {
-                                let _ = self.fix_current_outfit_for_wardrobe_save(g);
+                                if let Ok(summary) = self.fix_current_outfit_for_wardrobe_save(g) {
+                                    if !summary.is_empty() {
+                                        let row_lbl = wardrobe_native::format_row_label("", &summary);
+                                        wardrobe_native::set_label(
+                                            wardrobe_native::leaf_hash(cat, idx),
+                                            &row_lbl,
+                                        );
+                                    }
+                                }
                             }
                         }
                         wardrobe_native::NativeEntry::CyclePieceVariant { hash, .. } => {

@@ -291,20 +291,74 @@ pub enum Given {
     Already,
 }
 
-/// Live `CItemDatabase` (`CItemInfo`) status for a piece hash.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// `CItemInfo + 0x18` restricted flag mask verified in GTA VI `1.0.2.1`:
+/// - bit 0 (`0x01`): restricted / ephemeral item (`0x142ebdc27`, `0x142ebd891`, `0x143e9b470`)
+/// - bit 3 (`0x08`): non-saveable / non-persistent flag (`sub_14333A450`: `(flags & 8) == 0 && (flags & 1) == 0`)
+pub const CITEM_RESTRICTED_MASK: u32 = 0x9;
+
+/// Live `CItemDatabase` (`CItemInfo`) + `UnlockManager` status for a piece hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ItemDbStatus {
     /// Item has a `CItemInfo` row in `CItemDatabase` (vanilla catalog or kept via `wardrobe.txt`).
     pub has_row: bool,
-    /// `CItemInfo + 0x18` bit 0 is set (restricted / non-saveable in native Safehouse Wardrobe).
+    /// Raw `CItemInfo + 0x18` flags dword (for per-item audit trace).
+    pub raw_flags: u32,
+    /// `CItemInfo + 0x0C` kind hash (when `has_row == true`).
+    pub item_db_kind: Option<u32>,
+    /// `(CItemInfo + 0x18) & 0x9 != 0` (bit 0 or bit 3 set; IDA `sub_14333A450`).
     pub restricted_flag: bool,
+    /// Unlocked & visible in `UnlockManager` (`0x044D_2510` bit 4 + `0x0150_0390` bit 2, gated by
+    /// `0x0150_03E0` with `a3 = 0`), or not gated by `UnlockManager` at all.
+    pub unlocked: bool,
+}
+
+impl Default for ItemDbStatus {
+    fn default() -> Self {
+        Self {
+            has_row: false,
+            raw_flags: 0,
+            item_db_kind: None,
+            restricted_flag: false,
+            unlocked: true,
+        }
+    }
+}
+
+impl ItemDbStatus {
+    /// Constructs an [`ItemDbStatus`] from raw `CItemInfo` fields and `UnlockManager` state.
+    pub const fn from_raw(
+        has_row: bool,
+        raw_flags: u32,
+        item_db_kind: Option<u32>,
+        unlocked: bool,
+    ) -> Self {
+        Self {
+            has_row,
+            raw_flags,
+            item_db_kind,
+            restricted_flag: has_row && (raw_flags & CITEM_RESTRICTED_MASK) != 0,
+            unlocked,
+        }
+    }
+}
+
+/// Filters `(item_hash, inventory_count)` entries from `CInventory` (`CInventoryItem + 0x18` from
+/// IDA `SET_COUNT = 0x142EBB700`), returning only items genuinely owned with `count > 0` (never
+/// treating depleted `count == 0` rows as owned).
+pub fn owned_from_entries<I: IntoIterator<Item = (u32, i64)>>(entries: I) -> alloc::collections::BTreeSet<u32> {
+    entries
+        .into_iter()
+        .filter_map(|(hash, count)| (hash != 0 && count > 0).then_some(hash))
+        .collect()
 }
 
 /// Known GTA VI 1.0.2.1 restricted/activity outfit & item hashes that cause the native Safehouse
 /// Wardrobe to refuse saving (`"Current outfit can't be saved"` `0x5D2F_D5C1` /
 /// `"Restricted ~1~ can't be saved"` `0x67F3_470B`).
-pub const RESTRICTED_ACTIVITY_HASHES: [u32; 6] = [
+pub const RESTRICTED_ACTIVITY_HASHES: [u32; 8] = [
     0x71FA_0D78, // ankletsprison_fr1_000_large_ws00_full (Lucia story prison anklet)
+    0x4A19_048D, // towelshower_mr1 (Jason shower towel)
+    0xAFFE_B862, // towelshower_fr1 (Lucia shower towel)
     0xE3C0_7CEB, // bathrobe (CHARACTER_PLAYER_OUTFIT_ROBES_001)
     0x7332_AB2E, // sleepwear 01 (CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_01)
     0x6575_0FB3, // sleepwear 02 (CHARACTER_PLAYER_OUTFIT_SLEEPWEAR_02)
@@ -325,7 +379,14 @@ pub const RESTRICTED_KINDS: [u32; 5] = [
 pub const fn is_restricted_activity_hash(hash: u32) -> bool {
     matches!(
         hash,
-        0x71FA_0D78 | 0xE3C0_7CEB | 0x7332_AB2E | 0x6575_0FB3 | 0x5A9A_00A4 | 0x84E5_08BA
+        0x71FA_0D78
+            | 0x4A19_048D
+            | 0xAFFE_B862
+            | 0xE3C0_7CEB
+            | 0x7332_AB2E
+            | 0x6575_0FB3
+            | 0x5A9A_00A4
+            | 0x84E5_08BA
     )
 }
 
@@ -337,6 +398,140 @@ pub const fn is_restricted_kind(kind: u32) -> bool {
     )
 }
 
+/// Complete GTA VI `1.0.2.1` wearable clothing/footwear/headwear/accessory/jewelry/piercing/
+/// wig/hair-accessory/grill/gear/extra/armor/towel kind classifier.
+///
+/// Explicitly excludes anatomical body/head/eyes/teeth/hair/skin/makeup/tattoo/bodyshape kinds
+/// and RAGE9 internal garment drape presets (`hoodiepresets`, `hempresets`, `collarsizepresets`, etc.).
+#[inline]
+pub const fn is_wardrobe_wearable_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        // Headwear, Wigs & Hair Accessories
+        0x9925_C067 // hats
+        | 0x119F_1244 // helmets
+        | 0xB8F8_D0AE // bandanas
+        | 0xBCC9_A791 // headphones
+        | 0x50FA_3613 // wigs
+        | 0x5438_003C // hairaccs
+        // Tops, Outerwear, Full Outfits & Other Clothes
+        | 0xB717_4333 // tshirts
+        | 0xC2F6_269A // tshirt
+        | 0x3F50_F104 // tanktops
+        | 0x1B3E_549C // shirts
+        | 0x690F_FEE0 // sweatshirts
+        | 0x70D4_BE6A // hoodies
+        | 0x96B7_9275 // bodice
+        | 0xB82D_0DBA // jackets
+        | 0xAC64_1C9A // gilets
+        | 0x485E_E834 // vests
+        | 0xE06D_30CE // coats
+        | 0xD26C_92CC // cape
+        | 0x3459_6CE1 // basetops
+        | 0xE067_789F // dress
+        | 0xAC82_AD6B // fullbody
+        | 0x9088_52AF // bodysuit
+        | 0x596D_BAB8 // costume
+        | 0x1FA3_2872 // swimsuit
+        | 0x76F0_E272 // aprons
+        | 0x5C61_768F // dirtapron
+        | 0x5AE6_B7F8 // other clothes group 1
+        | 0x8821_AB7C // other clothes group 2
+        | 0x9043_C230 // other clothes group 3
+        | 0xB0BE_5649 // fitted
+        | 0xD3B8_0D0F // specialcase
+        // Pants / Bottoms
+        | 0x1D4C_528A // pants
+        | 0x9173_11A8 // shorts
+        | 0xA0E3_AB7F // skirts
+        | 0x4E34_7DC1 // basebottoms
+        // Underwear & Socks
+        | 0x768B_C00A // undies
+        | 0xA997_270C // bras
+        | 0xB26E_035D // lingerie
+        | 0x7B42_0F92 // socks
+        // Shoes / Footwear
+        | 0xD7C6_BADD // shoes
+        | 0x777E_C6EF // boots
+        // Eyewear, Masks, Gloves, Jewelry, Piercings, Grills, Belts, Bags, Gear, Extras
+        | 0xD49A_5421 // shades
+        | 0xAA76_2282 // specs
+        | 0x7A4C_DFC3 // goggles
+        | 0x7505_EF42 // masks
+        | 0xBF71_8B3A // wraps
+        | 0xEABE_0032 // gloves
+        | 0x7FE8_4E9E // watches
+        | 0xE42F_A6F7 // bracelets
+        | 0x192E_2C0B // braceletleft
+        | 0x284F_1925 // necklaces
+        | 0x7939_AA29 // rings
+        | 0x30A1_9102 // bodychains
+        | 0xC612_EE21 // anklets
+        | 0x1B2A_E76C // piercings
+        | 0x8009_30D2 // bodypiercings
+        | 0xCC22_98F7 // piercinginvearlobes
+        | 0x0F32_7CC6 // piercinginvlip
+        | 0x3F69_BB8E // piercinginvupearlt
+        | 0x5C24_26FA // piercinginvbrowrt
+        | 0x93D0_787E // piercinginvupearrt
+        | 0xC003_799B // piercinginvbrowlt
+        | 0xDF1E_409B // piercinginvnose
+        | 0xB1B1_9590 // teethaccs (grills)
+        | 0x2BBA_24D3 // beltbuckles
+        | 0xCB93_90D3 // beltattachments
+        | 0xA0D2_7180 // backpacks
+        | 0x9EE0_C21A // loot_bag
+        | 0x5138_5A91 // loot_parachute
+        | 0x36F7_8B53 // bagstraps
+        | 0xE193_801E // holstersleg
+        | 0x9BD3_32FB // holstersshoulder
+        | 0xBC87_A0F7 // slings
+        | 0xE6D5_B700 // gunstraps
+        | 0xA478_703E // lights
+        | 0x2558_4DB6 // camera
+        | 0x5FC2_9285 // neckwear
+        | 0x877A_2CF7 // suspenders
+        | 0x3F7F_3587 // badges
+        | 0x5374_A87E // patches
+        | 0xF833_735A // pins
+        | 0xF964_BFB7 // tags
+        | 0xB448_9362 // tapes
+        | 0xA618_C5C9 // medical
+        // Restricted wearable kinds (shower towel + all 4 armor slots)
+        | 0x93D8_D754 // towel
+        | 0x2385_8DCE // armorarm
+        | 0x6283_5DE4 // armorloadout
+        | 0x8E88_BCDE // armorleg
+        | 0xF8BB_65BE // armortorso
+    )
+}
+
+/// Returns `true` if a worn item MUST be inspected by the Wardrobe Save Fixer (never skipping
+/// Armor, Piercings, Wigs, HairAccs, Grills, Activity Outfits, Shower Towels, Mod Anchors,
+/// catalog items, or restricted/locked `CItemDatabase` rows — while skipping anatomical body
+/// parts, hair, skin, tattoos, makeup, bodyshape morphs, and RAGE9 internal drape presets).
+#[inline]
+pub fn is_wardrobe_wearable_item(
+    hash: u32,
+    piece_kind: Option<u32>,
+    db: ItemDbStatus,
+    listed: bool,
+    is_mod_anchor: bool,
+) -> bool {
+    if is_mod_anchor || is_restricted_activity_hash(hash) {
+        return true;
+    }
+    if piece_kind.is_some_and(is_restricted_kind) || db.item_db_kind.is_some_and(is_restricted_kind) {
+        return true;
+    }
+    if piece_kind.is_some_and(is_wardrobe_wearable_kind)
+        || db.item_db_kind.is_some_and(is_wardrobe_wearable_kind)
+    {
+        return true;
+    }
+    listed || (db.has_row && (db.restricted_flag || !db.unlocked))
+}
+
 /// Reason a worn clothing piece blocks GTA VI's native Safehouse Wardrobe from saving the outfit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveBlockerKind {
@@ -345,8 +540,9 @@ pub enum SaveBlockerKind {
     /// Unowned saveable piece (vanilla catalog item OR non-catalog piece with a valid `keep_like`
     /// template) that can be granted cleanly via `keep::keep`.
     UnownedSaveable,
-    /// Restricted / activity / prison / mission / armor item (`CItemInfo + 0x18 & 1`, shower towel,
-    /// bathrobe, sleepwear, gym, activity swimwear, armor).
+    /// Restricted / story-locked / activity / prison / mission / armor item
+    /// (`(CItemInfo + 0x18) & 0x9 != 0`, `!UnlockManager`, shower towel, bathrobe, sleepwear,
+    /// gym, activity swimwear, armor).
     Restricted,
     /// Non-catalog / NPC / pack item with no valid wardrobe template (`keep_like == None`).
     /// Never forged into savegames — must be removed to save the outfit cleanly.
@@ -361,10 +557,24 @@ pub struct SaveBlocker {
     pub label: String,
 }
 
+/// Full per-item audit trace entry emitted to `viper.log` on Wardrobe Save Fix / Diagnose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveAuditItem {
+    pub item: Item,
+    pub piece_kind: Option<u32>,
+    pub db: ItemDbStatus,
+    pub listed: bool,
+    pub owned: bool,
+    pub wearable: bool,
+    pub blocker: Option<SaveBlockerKind>,
+    pub label: String,
+}
+
 /// Summary of all items currently blocking native Safehouse Wardrobe saving.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SaveDiagnosis {
     pub blockers: Vec<SaveBlocker>,
+    pub audit: Vec<SaveAuditItem>,
 }
 
 impl SaveDiagnosis {
@@ -428,8 +638,10 @@ pub fn classify_wardrobe_save_item(
         return Some(SaveBlockerKind::AntiResetAnchor);
     }
     if db.restricted_flag
+        || !db.unlocked
         || is_restricted_activity_hash(hash)
         || kind_hash.is_some_and(is_restricted_kind)
+        || db.item_db_kind.is_some_and(is_restricted_kind)
     {
         return Some(SaveBlockerKind::Restricted);
     }
@@ -510,9 +722,10 @@ mod runtime {
     use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
     use viper_rt::{hooks, sys};
 
-    /// Pointers of the game: the item database, and the item lists.
+    /// Pointers of the game: the item database, item lists, and unlock manager.
     const DATABASE: usize = 0x0ABB_75A0;
     const SETS: usize = 0x0ABB_8E50;
+    const UNLOCK_MGR_PTR: usize = 0x0A92_2F90;
 
     /// Functions of the game that are called or watched, with the bytes they begin with.
     const LOOKUP: (u32, &[u8]) = (0x00B1_ED80, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x89, 0xD6, 0x48, 0x89, 0xCF]);
@@ -521,6 +734,8 @@ mod runtime {
         (0x0150_0390, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x3D]),
         (0x020F_4290, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x3D]),
     ];
+    /// Read-only `UnlockManager` hash-table membership check (IDA `0x1415003E0`; MUST pass `a3 = 0`).
+    const UNLOCK_HAS_ENTRY: (u32, &[u8]) = (0x0150_03E0, &[0x56, 0x53, 0x85, 0xD2, 0x74]);
     /// As many of those bytes as are moved to make room for the jump.
     const MOVED: usize = 6;
     const TEXT: (u32, &[u8]) = (0x0375_D280, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x45, 0x31, 0xC9, 0x31, 0xF6]);
@@ -804,6 +1019,11 @@ mod runtime {
         rd::<u32>(rd::<usize>(item + 0x38)? + 8)
     }
 
+    /// Reads `CInventoryItem + 0x18` count (IDA `SET_COUNT = 0x142EBB700`: `*(_QWORD *)(a1 + 24) = a2`).
+    fn count_of(item: usize) -> i64 {
+        rd::<i64>(item + 0x18).unwrap_or(0)
+    }
+
     fn by_id(core: usize, id: usize) -> usize {
         // SAFETY: `core` is the inventory's table of IDs (checked by its own container), `id` 16 readable bytes.
         let f: unsafe extern "win64" fn(usize, usize) -> usize = unsafe { core::mem::transmute(at(ID_FIND)) };
@@ -834,11 +1054,21 @@ mod runtime {
     fn give(k: &Kept, restyle: bool) -> Result<Given, &'static str> {
         let base = hooks::game_base();
         let c = clothes().ok_or("no inventory")?;
+        let method = |object: usize, at: usize| rd::<usize>(object).and_then(|t| rd::<usize>(t + at));
         if let Some(&have) = c.items.iter().find(|&&i| hash_of(i) == Some(k.hash)) {
+            let mut restored_count = false;
+            if count_of(have) <= 0 && method(have, 0x80) == Some(base + SET_COUNT) {
+                // SAFETY: verified `CInventoryItem` vtable slot `0x80 == SET_COUNT`.
+                unsafe {
+                    let set_count: unsafe extern "win64" fn(usize, u64) = core::mem::transmute(base + SET_COUNT);
+                    set_count(have, 1);
+                }
+                restored_count = true;
+            }
             if restyle && k.style != 0 && rd::<u32>(have + 0x54) != Some(k.style) {
                 safe_mem::try_write_bytes(have + 0x54, &k.style.to_le_bytes());
             }
-            return Ok(Given::Already);
+            return Ok(if restored_count { Given::Now } else { Given::Already });
         }
         let info = info(k.hash).ok_or("no row")?;
         let slot = slot_of(info).ok_or("no slot")?;
@@ -848,7 +1078,6 @@ mod runtime {
             .filter(|&p| rd::<u32>(p + 0x60).is_some_and(|n| n > 0 && n < 0x100_0000) && rd::<usize>(p + 0x68).is_some_and(|g| rd::<u64>(g).is_some()))
             .find(|&p| by_id(p, c.part + 0x20) == c.part)
             .ok_or("no table of IDs")?;
-        let method = |object: usize, at: usize| rd::<usize>(object).and_then(|t| rd::<usize>(t + at));
         if method(c.part, 0x48) != Some(base + ADD_CHILD) {
             return Err("another kind of container");
         }
@@ -925,35 +1154,78 @@ mod runtime {
         }
     }
 
-    /// What the player has.
+    /// What the player genuinely owns (`CInventoryItem + 0x18` count > 0, IDA `SET_COUNT = 0x142EBB700`).
     pub fn owned() -> BTreeSet<u32> {
         if hooks::game_base() == 0 || !starts(INVENTORY) {
             return BTreeSet::new();
         }
-        clothes().map(|c| c.items.iter().filter_map(|&i| hash_of(i)).collect()).unwrap_or_default()
+        clothes()
+            .map(|c| {
+                owned_from_entries(
+                    c.items
+                        .iter()
+                        .filter_map(|&i| Some((hash_of(i)?, count_of(i)))),
+                )
+            })
+            .unwrap_or_default()
     }
 
-    /// Reads `CItemDatabase` (`CItemInfo`) presence and `CItemInfo + 0x18` bit 0 (restricted /
-    /// non-saveable flag) safely for `hash`.
+    /// Checks native `UnlockManager` visibility (`0x044D_2510` bit 4) and unlock (`0x0150_0390`
+    /// bit 2) for `hash`, strictly gated by `0x0150_03E0(mgr, hash, 0)` (IDA verified: `a3 = 0`).
+    /// Items without an entry in `UnlockManager` (or when the table is empty) return `true`.
+    fn is_item_unlocked(hash: u32) -> bool {
+        let base = hooks::game_base();
+        if base == 0 || hash == 0 || !starts(UNLOCK_HAS_ENTRY) {
+            return true;
+        }
+        let Some(mgr) = rd::<usize>(base + UNLOCK_MGR_PTR).filter(|&p| safe_mem::valid_range(p, 0x10)) else {
+            return true;
+        };
+        if rd::<u32>(mgr + 4).unwrap_or(0) == 0 {
+            return true;
+        }
+        // SAFETY: `UNLOCK_HAS_ENTRY` prologue verified; read-only membership check with `a3 = 0`.
+        let has_entry: unsafe extern "win64" fn(usize, u32, u8) -> u8 =
+            unsafe { core::mem::transmute(at(UNLOCK_HAS_ENTRY)) };
+        if unsafe { has_entry(mgr, hash, 0) } == 0 {
+            return true;
+        }
+        // Check bit 4 (visible, `UNLOCKS[0]`) and bit 2 (unlocked, `UNLOCKS[1]`); NEVER require
+        // `UNLOCKS[2]` (bit 8) which defaults false when empty.
+        for &u in &UNLOCKS[..2] {
+            let first = rd::<u8>(at(u));
+            if !matches!(first, Some(0xE9 | 0xFF)) && !starts(u) {
+                continue;
+            }
+            // SAFETY: verified prologue or chained hook; read-only unlock query.
+            let f: Unlock = unsafe { core::mem::transmute(at(u)) };
+            if unsafe { f(hash, 0) } == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reads `CItemDatabase` (`CItemInfo`) presence, kind (`+0x0C`), restricted flags
+    /// (`(CItemInfo + 0x18) & 0x9 != 0`, IDA `sub_14333A450`), and `UnlockManager` status safely.
     pub fn item_db_status(hash: u32) -> ItemDbStatus {
         if hash == 0 || hooks::game_base() == 0 {
             return ItemDbStatus::default();
         }
+        let unlocked = is_item_unlocked(hash);
         let first = rd::<u8>(at(LOOKUP));
         if !matches!(first, Some(0xE9 | 0xFF)) && !starts(LOOKUP) {
-            return ItemDbStatus::default();
+            return ItemDbStatus::from_raw(false, 0, None, unlocked);
         }
         let Some(ptr) = info(hash) else {
-            return ItemDbStatus::default();
+            return ItemDbStatus::from_raw(false, 0, None, unlocked);
         };
         if !safe_mem::valid_range(ptr, 0x20) {
-            return ItemDbStatus::default();
+            return ItemDbStatus::from_raw(false, 0, None, unlocked);
         }
-        let flags = rd::<u32>(ptr + 0x18).unwrap_or(0);
-        ItemDbStatus {
-            has_row: true,
-            restricted_flag: (flags & 1) != 0,
-        }
+        let raw_flags = rd::<u32>(ptr + 0x18).unwrap_or(0);
+        let item_db_kind = rd::<u32>(ptr + 0x0C).filter(|&k| k != 0);
+        ItemDbStatus::from_raw(true, raw_flags, item_db_kind, unlocked)
     }
 
     /// Sees to it that kept pieces are listed and with their character; for a timer.
@@ -988,7 +1260,11 @@ mod runtime {
             if self.still < 4 || self.still % 4 != 0 {
                 return;
             }
-            let have: BTreeSet<u32> = c.items.iter().filter_map(|&i| hash_of(i)).collect();
+            let have = owned_from_entries(
+                c.items
+                    .iter()
+                    .filter_map(|&i| Some((hash_of(i)?, count_of(i)))),
+            );
             let mut given = 0;
             for k in list {
                 let Some(i) = known(k.hash) else { continue };
@@ -1189,9 +1465,20 @@ mod tests {
 
     #[test]
     fn wardrobe_save_classifier_identifies_all_blocker_types_and_clean_items() {
-        let ok_db = ItemDbStatus { has_row: true, restricted_flag: false };
-        let restricted_db = ItemDbStatus { has_row: true, restricted_flag: true };
+        let ok_db = ItemDbStatus::from_raw(true, 0, Some(0x1D4C_528A), true);
+        let bit0_db = ItemDbStatus::from_raw(true, 0x1, Some(0x1B3E_549C), true);
+        let bit3_db = ItemDbStatus::from_raw(true, 0x8, Some(0x1B3E_549C), true);
+        let both_db = ItemDbStatus::from_raw(true, 0x9, Some(0x1B3E_549C), true);
+        let other_flags_db = ItemDbStatus::from_raw(true, 0x16, Some(0x1B3E_549C), true);
+        let locked_db = ItemDbStatus::from_raw(true, 0, Some(0x1B3E_549C), false);
         let no_db = ItemDbStatus::default();
+
+        // 0. CItemInfo + 0x18 mask `0x9` (IDA `sub_14333A450`): bits 0 & 3 both trigger restricted,
+        //    unrelated bits (e.g. `0x16 = 0b10110`) do NOT!
+        assert!(bit0_db.restricted_flag);
+        assert!(bit3_db.restricted_flag);
+        assert!(both_db.restricted_flag);
+        assert!(!other_flags_db.restricted_flag);
 
         // 1. Owned vanilla catalog item -> clean (None).
         assert_eq!(
@@ -1205,7 +1492,7 @@ mod tests {
         );
         // 3. Lingering unowned anti-reset anchors (Lucia prison anklet & Jason bangle).
         assert_eq!(
-            classify_wardrobe_save_item(0x71FA_0D78, Some(0xC612_EE21), restricted_db, false, false, true, false, true),
+            classify_wardrobe_save_item(0x71FA_0D78, Some(0xC612_EE21), bit0_db, false, false, true, false, true),
             Some(SaveBlockerKind::AntiResetAnchor)
         );
         assert_eq!(
@@ -1226,26 +1513,83 @@ mod tests {
             classify_wardrobe_save_item(0x2002, Some(0x1B3E_549C), no_db, false, false, false, true, true),
             Some(SaveBlockerKind::UnownedSaveable)
         );
-        // 6. Restricted items: CItemInfo+0x18 bit 0, bathrobe, sleepwear, gym, swimwear, shower towel, armor.
-        assert_eq!(
-            classify_wardrobe_save_item(0x3001, Some(0x1B3E_549C), restricted_db, true, true, false, true, true),
-            Some(SaveBlockerKind::Restricted)
-        );
-        for h in [0xE3C0_7CEB, 0x7332_AB2E, 0x6575_0FB3, 0x5A9A_00A4, 0x84E5_08BA] {
+        // 6. Restricted items: CItemInfo+0x18 bit 0, bit 3 (`0x8`), combined `0x9`, UnlockManager
+        //    story-locked (`unlocked == false`), Jason & Lucia shower towels, bathrobe, sleepwear,
+        //    gym, swimwear, towel kind, armor kinds.
+        for db in [bit0_db, bit3_db, both_db, locked_db] {
+            assert_eq!(
+                classify_wardrobe_save_item(0x3001, Some(0x1B3E_549C), db, true, true, false, true, true),
+                Some(SaveBlockerKind::Restricted)
+            );
+            // Even when unowned & catalog-listed, story-locked/bit3 items MUST classify as
+            // Restricted (stripped), NEVER UnownedSaveable (granted)!
+            assert_eq!(
+                classify_wardrobe_save_item(0x3001, Some(0x1B3E_549C), db, true, false, false, true, true),
+                Some(SaveBlockerKind::Restricted)
+            );
+        }
+        for h in [0x4A19_048D, 0xAFFE_B862, 0xE3C0_7CEB, 0x7332_AB2E, 0x6575_0FB3, 0x5A9A_00A4, 0x84E5_08BA] {
             assert_eq!(
                 classify_wardrobe_save_item(h, None, no_db, false, false, false, true, true),
                 Some(SaveBlockerKind::Restricted)
             );
         }
-        assert_eq!(
-            classify_wardrobe_save_item(0x3002, Some(0x93D8_D754), no_db, false, false, false, true, true),
-            Some(SaveBlockerKind::Restricted)
-        );
+        for k in RESTRICTED_KINDS {
+            assert_eq!(
+                classify_wardrobe_save_item(0x3002, Some(k), no_db, false, false, false, true, true),
+                Some(SaveBlockerKind::Restricted)
+            );
+            let db_with_kind = ItemDbStatus::from_raw(true, 0, Some(k), true);
+            assert_eq!(
+                classify_wardrobe_save_item(0x3003, None, db_with_kind, true, true, false, true, true),
+                Some(SaveBlockerKind::Restricted)
+            );
+        }
         // 7. Non-catalog unkeepable item -> NonSaveable (never forged!).
         assert_eq!(
             classify_wardrobe_save_item(0x4001, Some(0x2558_4DB6), no_db, false, false, false, false, true),
             Some(SaveBlockerKind::NonSaveable)
         );
+    }
+
+    #[test]
+    fn owned_inventory_excludes_depleted_count_zero_entries() {
+        let owned = owned_from_entries([
+            (0x1001, 1),
+            (0x1002, 0),  // depleted CInventoryItem + 0x18 count == 0!
+            (0x1003, -1), // invalid negative count
+            (0x1004, 3),
+            (0, 5),       // null hash ignored
+        ]);
+        assert!(owned.contains(&0x1001));
+        assert!(!owned.contains(&0x1002), "count==0 entry must NOT be treated as owned");
+        assert!(!owned.contains(&0x1003));
+        assert!(owned.contains(&0x1004));
+        assert_eq!(owned.len(), 2);
+    }
+
+    #[test]
+    fn wearable_classifier_catches_armor_piercings_wigs_grills_towels_and_skips_anatomy_and_drapes() {
+        let no_db = ItemDbStatus::default();
+        let bit3_db = ItemDbStatus::from_raw(true, 0x8, None, true);
+        let locked_db = ItemDbStatus::from_raw(true, 0, None, false);
+
+        // Must inspect: Armor, Piercings, Wigs, HairAccs, Grills, Jason shower towel, Activity Outfits.
+        assert!(is_wardrobe_wearable_item(0xAAAA_0001, Some(0xF8BB_65BE), no_db, false, false)); // armortorso
+        assert!(is_wardrobe_wearable_item(0xAAAA_0002, Some(0xCC22_98F7), no_db, false, false)); // piercinginvearlobes
+        assert!(is_wardrobe_wearable_item(0xAAAA_0003, Some(0x50FA_3613), no_db, false, false)); // wigs
+        assert!(is_wardrobe_wearable_item(0xAAAA_0004, Some(0x5438_003C), no_db, false, false)); // hairaccs
+        assert!(is_wardrobe_wearable_item(0xAAAA_0005, Some(0xB1B1_9590), no_db, false, false)); // teethaccs (grills)
+        assert!(is_wardrobe_wearable_item(0x4A19_048D, None, no_db, false, false));              // Jason shower towel
+        assert!(is_wardrobe_wearable_item(0x5A9A_00A4, None, no_db, false, false));              // Workout outfit
+        // Exotic/unknown kind with restricted bit 3 or UnlockManager lock MUST still be inspected!
+        assert!(is_wardrobe_wearable_item(0xAAAA_0006, None, bit3_db, false, false));
+        assert!(is_wardrobe_wearable_item(0xAAAA_0007, None, locked_db, false, false));
+
+        // Must skip: anatomical body parts, tattoos, and RAGE9 internal drape presets (`hoodiepresets`).
+        assert!(!is_wardrobe_wearable_item(0xBBBB_0001, Some(0xC8F7_2E9C), no_db, false, false)); // bodyuppers
+        assert!(!is_wardrobe_wearable_item(0xBBBB_0002, Some(0x006F_ABE3), no_db, false, false)); // tattoo
+        assert!(!is_wardrobe_wearable_item(0xBBBB_0003, Some(0x005C_3AC7), no_db, false, false)); // hoodiepresets
     }
 
     #[test]
