@@ -930,7 +930,7 @@ mod runtime {
 
     /// Reads what is kept. Before any save is loaded: the game drops saved items it has no row for.
     pub fn start() -> Vec<Kept> {
-        let path = sys::WidePath::join(&[&sys::exe_dir()], &format!("mods\\viper_appearance_menu\\{FILE}"));
+        let path = sys::WidePath::join(&[&sys::viper_dir()], &format!("mods\\viper_appearance_menu\\{FILE}"));
         let list = sys::read_file(&path, 1 << 20).map(|b| parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
         if !list.is_empty() {
             for k in &list {

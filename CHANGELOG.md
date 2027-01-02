@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.1.5-beta.3
+
+- Fixed a movement lock after closing the menu. New keyboard or controller inputs no longer prolong the block, and held menu buttons can only delay movement briefly.
+
 ## v2.1.5-beta.2
 
 - **Synced verified GTA VI `1.0.2.1` IDA Wardrobe Save Fixer fixes (`src/keep.rs`, `src/lib.rs`)**:

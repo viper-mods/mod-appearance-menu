@@ -74,7 +74,7 @@ fn ensure_mod_log_file() {
     #[cfg(all(not(test), target_os = "windows", target_arch = "x86_64"))]
     {
         if !viper_rt::log::has_file() {
-            let dir = viper_rt::sys::exe_dir();
+            let dir = viper_rt::sys::viper_dir();
             if !dir.is_empty() {
                 let mods_dir = viper_rt::sys::WidePath::join(&[&dir], "mods");
                 let _ = viper_rt::sys::create_dir(&mods_dir);

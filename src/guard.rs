@@ -211,7 +211,7 @@ pub fn start() {
         TABLES_AT.store(base + TABLES as usize, Relaxed);
         LOOKUP_AT.store(base + LOOKUP as usize, Relaxed);
     }
-    let dir = sys::exe_dir();
+    let dir = sys::viper_dir();
     let path = sys::WidePath::join(&[&dir], &alloc::format!("mods\\viper_appearance_menu\\{FILE}"));
     if let Some(bytes) = sys::read_file(&path, 1 << 16) {
         for line in String::from_utf8_lossy(&bytes).lines() {
