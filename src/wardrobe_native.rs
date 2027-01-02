@@ -2058,8 +2058,12 @@ mod tests {
         );
     }
 
+    // Both tests replace CAT_COUNT, leaf counts and the pending command queue.
+    static SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn category_tree_labels_and_lifecycle_commands_round_trip() {
+        let _session = SESSION.lock().unwrap();
         assert_eq!(format_row_label("Hair", "<Body> & Style"), "Hair: Body & Style");
         let cats = vec![
             NativeCategory {
@@ -2163,6 +2167,7 @@ mod tests {
 
     #[test]
     fn leaf_hash_decode_and_wardrobe_state_machine_prevent_store_hijack_and_recover_across_reloads() {
+        let _session = SESSION.lock().unwrap();
         for c in 0..MAX_CATS {
             for li in [0usize, 1, 17, MAX_LEAVES_PER_CAT - 1] {
                 assert_eq!(decode_leaf_hash(leaf_hash(c, li)), Some((c, li)));

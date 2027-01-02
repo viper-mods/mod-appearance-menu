@@ -99,6 +99,13 @@ impl Holds {
         self.checks = [Some((model, g.now_ms() + 3000)), Some((model, g.now_ms() + 10000))];
     }
 
+    // Manual removal shares the fixer's exclusions without scheduling a diagnostic.
+    pub fn take_off(&mut self, g: &Game<'_>, model: u64, h: u32) {
+        if LEADS.contains(&model) && self.send(g, model, h, true) {
+            self.save(g, model);
+        }
+    }
+
     pub fn wear(&mut self, g: &Game<'_>, model: u64, h: u32) {
         if self.send(g, model, h, false) {
             self.save(g, model);

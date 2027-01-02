@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.5-beta.5
+
+- Take off individual face and ear piercings in Wearing now, or choose None in the corresponding body part list.
+- Manually removed piercings stay out of automatic restores for that character until you select them again. Individual removals leave saved looks intact.
+
 ## v2.1.5-beta.4
 
 - The fixer now catches owned piercings missing from the wardrobe catalog. Presets, pins and staged edits respect the fix.

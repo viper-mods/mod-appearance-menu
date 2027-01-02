@@ -1027,6 +1027,11 @@ fn matches(haystack: &str, query: &str) -> bool {
 /// Native `SLOT_SKINTONE` (`0x2B7F_9BC8`) kind hash: clearing it returns Lucia/Jason to their stock skin tone.
 const KIND_SKINTONE: u32 = 0x2B7F_9BC8;
 
+// A menu affordance only. Keep the catalog's body flag for identity, saves and swaps.
+fn face_or_ear_piercing(kind: u32) -> bool {
+    anchor::is_piercing_kind(kind) && !matches!(kind, 0x1B2A_E76C | 0x8009_30D2)
+}
+
 /// Something that can be put on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
@@ -1214,7 +1219,7 @@ struct Wardrobe {
     listed: usize,
     /// What the player called a kind of piece, and whether they said it is clothes.
     labels: BTreeMap<u32, (String, bool)>,
-    /// Everything on the character that is not in "Wearing now".
+    /// Body editor items, including piercings also shown in Wearing now.
     body_items: Vec<Item>,
     body_open: usize,
     cache: Option<sets::Cache>,
@@ -3437,9 +3442,14 @@ impl Wardrobe {
                 let place = place.clone();
                 self.kind = Some(place.clone());
                 let rows = self.list_rows(g, "");
-                if self.use_shop_screen() && self.preview_on && !self.shown.is_empty() {
+                let piercing = self.piercing_list_kind();
+                // Offline removals must stage against the target, not preview on the player.
+                let stage_piercing = piercing.is_some() && self.offline_slot.is_some();
+                if !stage_piercing && self.use_shop_screen() && self.preview_on && !self.shown.is_empty() {
                     let mut list: Vec<Choice> = Vec::with_capacity(self.shown.len() + 1);
-                    if place == "Skin / Skin tone" {
+                    if let Some(kind) = piercing {
+                        list.push(Choice::ClearKind(kind));
+                    } else if place == "Skin / Skin tone" {
                         list.push(Choice::ClearKind(KIND_SKINTONE));
                     }
                     list.extend(self.shown.iter().map(|&i| Choice::Piece(i, 0)));
@@ -3502,8 +3512,24 @@ impl Wardrobe {
         }
     }
 
+    // Only a leaf with one kind can offer None. Never clear a mixed section or search.
+    fn piercing_list_kind(&self) -> Option<u32> {
+        if !matches!(self.group, Group::Body | Group::OwnBody) {
+            return None;
+        }
+        let first = &self.pieces[*self.shown.first()?];
+        (self.kind.as_deref() == Some(first.kind) && face_or_ear_piercing(first.kind_hash)
+            && self.shown.iter().all(|&i| self.pieces[i].kind_hash == first.kind_hash))
+            .then_some(first.kind_hash)
+    }
+
     /// Choosing a piece in a list of pieces (`self.shown`): wear / preview it, or open its styles.
     fn list_select(&mut self, g: &Game<'_>, menu: &mut Menu, row: usize) -> Result<()> {
+        let row = match self.piercing_list_kind() {
+            Some(kind) if row == 0 => return self.choose(g, menu, alloc::vec![Choice::ClearKind(kind)], 0),
+            Some(_) => row - 1,
+            None => row,
+        };
         if let Some(&i) = self.shown.get(row) {
             if self.preview_on || self.pieces[i].variants.len() == 1 || self.group == Group::Favorites {
                 let fav_group = self.group == Group::Favorites;
@@ -3535,16 +3561,16 @@ impl Wardrobe {
             let pieces = &self.pieces;
             self.shown.sort_by_key(|&i| pieces[i].hash);
         }
-        self.shown
-            .iter()
-            .map(|&i| {
+        let none = self.piercing_list_kind().map(|_| Row::action("None").detail("Remove"));
+        none.into_iter()
+            .chain(self.shown.iter().map(|&i| {
                 let p = &self.pieces[i];
                 let n = p.variants.len();
                 let fav = self.favorites.is_favorite(self.fav_model, p.hash);
                 let base_label = if self.group == Group::Ids { format!("{:08X}  {}", p.hash, p.label) } else { p.label.clone() };
                 let label = if fav { format!("* {base_label}") } else { base_label };
                 let row = if n > 1 && self.group != Group::Favorites { Row::submenu(label) } else { Row::action(label) };
-                let row = if p.body && !under(p.kind, BODY_SHAPE) {
+                let row = if p.body && !face_or_ear_piercing(p.kind_hash) && !under(p.kind, BODY_SHAPE) {
                     row.description("Part of the body: taking it off removes part of the character.")
                 } else {
                     row
@@ -3562,7 +3588,7 @@ impl Wardrobe {
                 let code = self.code(p.hash, &p.raw);
                 let row = row.detail(detail.trim());
                 if row.description.is_empty() { row.description(code) } else { row }
-            })
+            }))
             .collect()
     }
 
@@ -3610,8 +3636,8 @@ impl Wardrobe {
             .collect()
     }
 
-    fn worn_rows(&mut self, g: &Game<'_>) -> Result<Vec<Row>> {
-        let mut worn = self.target_items(g)?;
+    fn read_worn(&mut self, g: &Game<'_>) -> Result<Vec<Item>> {
+        let worn = self.target_items(g)?;
         if worn.iter().any(|i| !self.by_hash.contains_key(&i.hash)) {
             self.refresh(g, true);
         }
@@ -3621,21 +3647,35 @@ impl Wardrobe {
                 None => viper::log!("worn: {:08X} is not in the game's list", i.hash),
             }
         }
-        // Clothes here; hair, skin, body parts and anything unknown go to the body editor.
-        let by_hash = &self.by_hash;
-        let pieces = &self.pieces;
-        let is_clothes = |i: &Item| by_hash.get(&i.hash).is_some_and(|&k| !pieces[k].body);
-        self.body_items = worn.iter().copied().filter(|i| !is_clothes(i)).collect();
-        worn.retain(is_clothes);
+        Ok(worn)
+    }
+
+    fn index_worn(&mut self, mut worn: Vec<Item>) {
+        let (by_hash, pieces) = (&self.by_hash, &self.pieces);
+        self.body_items = worn.iter().copied().filter(|i| by_hash.get(&i.hash).is_none_or(|&k| pieces[k].body)).collect();
+        worn.retain(|i| by_hash.get(&i.hash).is_some_and(|&k| !pieces[k].body || face_or_ear_piercing(pieces[k].kind_hash)));
         self.worn = worn;
+    }
+
+    fn worn_rows(&mut self, g: &Game<'_>) -> Result<Vec<Row>> {
+        let worn = self.read_worn(g)?;
+        self.index_worn(worn);
+        Ok(self.worn_actions())
+    }
+
+    fn worn_actions(&self) -> Vec<Row> {
         let mut rows: Vec<Row> = self
             .worn
             .iter()
             .map(|i| {
                 let p = &self.pieces[self.by_hash[&i.hash]];
-                Row::action(p.label.clone())
-                    .detail(leaf(p.kind))
-                    .description(format!("Take it off. ID {:08X} {:08X}", i.hash, i.variant))
+                // Several locations can all have the same item label (e.g. Silver).
+                let row = if face_or_ear_piercing(p.kind_hash) {
+                    Row::action(leaf(p.kind)).detail(p.label.clone())
+                } else {
+                    Row::action(p.label.clone()).detail(leaf(p.kind))
+                };
+                row.description(format!("Take it off. ID {:08X} {:08X}", i.hash, i.variant))
             })
             .collect();
         rows.push(
@@ -3651,7 +3691,7 @@ impl Wardrobe {
                     .description("Restore pieces previously moved from Body to Clothes (custom_names.txt) back to their original Body categories."),
             );
         }
-        Ok(rows)
+        rows
     }
 
     /// The player's own character, and its key in what is kept. `None`: the menu is about someone else.
@@ -4248,8 +4288,10 @@ impl Wardrobe {
             self.keep_rows = alloc::vec![KeepRow::Nothing];
             return Ok(alloc::vec![Row::action("Only for your own character").description("The game keeps clothes for the character you play. Choose Current Player as the target.")]);
         };
-        self.worn_rows(g)?;
-        let live_items = self.target_items(g).unwrap_or_else(|_| self.worn.clone());
+        let live_items = self.read_worn(g)?;
+        // Keep the save list clothing-only. Diagnostics still inspect the full outfit.
+        let clothes: Vec<_> = live_items.iter().copied()
+            .filter(|i| self.by_hash.get(&i.hash).is_some_and(|&k| !self.pieces[k].body)).collect();
         let model_hash = g.player().ok().and_then(|p| p.model().ok()).map(|m| m.hash()).unwrap_or(key);
         let (listed, owned) = (keep::listed(key), keep::owned());
         let diag = self.diagnose_wardrobe_save(key, model_hash, &live_items, &listed, &owned);
@@ -4293,7 +4335,7 @@ impl Wardrobe {
         let mut loose = 0;
         let mut shown_hashes: BTreeSet<u32> = BTreeSet::new();
         let insert_all_at = rows.len();
-        for &i in &self.worn {
+        for &i in &clothes {
             shown_hashes.insert(i.hash);
             let label = self.pieces[self.by_hash[&i.hash]].label.clone();
             let ours = self.kept.iter().find(|k| k.model == key && k.hash == i.hash);
@@ -4374,7 +4416,7 @@ impl Wardrobe {
                 }
             }
         }
-        for k in self.kept.iter().filter(|k| k.model == key && k.like != k.hash && !self.worn.iter().any(|i| i.hash == k.hash)) {
+        for k in self.kept.iter().filter(|k| k.model == key && k.like != k.hash && !clothes.iter().any(|i| i.hash == k.hash)) {
             rows.push(if keep::piece_there(k.hash) {
                 Row::action(k.label.clone()).detail("Saved").description("It hangs in the wardrobe at home. Choose it to take it out of there.")
             } else {
@@ -4522,7 +4564,11 @@ impl Wardrobe {
             Row::action("Show me where it is").description("Hides this part for a moment, so you see which one it is."),
             Row::action("Swap for another").detail(format!("{others} of this kind")).description("Goes through all parts of the same kind one by one. Undone unless you keep one."),
             Row::action("Change its style").detail(format!("{styles} styles")).description("Goes through the colors and variants of this same part."),
-            Row::action("Hide it").description("Takes this part off for good. It can leave a hole in the body. Put everything back undoes it."),
+            if known.is_some_and(|p| face_or_ear_piercing(p.kind_hash)) {
+                Row::action("Remove").description(format!("Take it off. ID {:08X} {:08X}", i.hash, i.variant))
+            } else {
+                Row::action("Hide it").description("Takes this part off for good. It can leave a hole in the body. Put everything back undoes it.")
+            },
             Row::action(if fav { "Remove from Favorites" } else { "Add to Favorites" })
                 .description("Star or unstar this body part or morph for the current character."),
         ];
@@ -4577,31 +4623,34 @@ impl Wardrobe {
         })
     }
 
+    fn take_off_item(&mut self, g: &Game<'_>, item: Item, label: &str, what: String) -> Result<bool> {
+        if let Some(slot) = self.offline_slot {
+            self.stage_remove_for_offline(g, slot, item.hash, label);
+            return Ok(true);
+        }
+        let (who, now) = self.current(g)?;
+        let items = now.iter().copied().filter(|i| i.hash != item.hash).collect();
+        let changed = self.change(g, who, &now, items, what);
+        if changed && self.is_piercing_hash(item.hash) {
+            if let Some(model) = g.ped_from_handle(who).and_then(|p| p.model().ok()) {
+                self.wardrobe_holds.take_off(g, model.hash(), item.hash);
+            }
+        }
+        Ok(changed)
+    }
+
     fn body_event(&mut self, g: &Game<'_>, menu: &mut Menu, row: usize) -> Result<()> {
         let Some(&item) = self.body_items.get(self.body_open) else { return Err(Error::NotFound) };
         let known = self.by_hash.get(&item.hash).copied();
         match (row, known) {
             (0, _) => self.flash(g, item)?,
             (3, _) => {
-                if let Some(slot) = self.offline_slot {
-                    self.stage_remove_for_offline(g, slot, item.hash, &self.body_label(&item));
+                let label = self.body_label(&item);
+                if self.take_off_item(g, item, &label, format!("Hidden: {label}"))? {
                     self.body_items.remove(self.body_open);
                     menu.input(Input::Back);
-                    let rows = self.body_rows();
                     if let Some(p) = menu.page_mut() {
-                        p.set_rows(rows);
-                    }
-                    return Ok(());
-                }
-                let what = format!("Hidden: {}", self.body_label(&item));
-                let (who, now) = self.current(g)?;
-                let items = now.iter().copied().filter(|i| i.hash != item.hash).collect();
-                if self.change(g, who, &now, items, what) {
-                    self.body_items.remove(self.body_open);
-                    menu.input(Input::Back);
-                    let rows = self.body_rows();
-                    if let Some(p) = menu.page_mut() {
-                        p.set_rows(rows);
+                        p.set_rows(self.body_rows());
                     }
                 }
             }
@@ -5305,6 +5354,7 @@ impl Wardrobe {
         match c {
             Choice::Piece(i, _) => &self.pieces[i].label,
             Choice::Set(i) => &self.sets[i].label,
+            Choice::ClearKind(k) if face_or_ear_piercing(k) => "None",
             Choice::ClearKind(_) => "Default (Stock)",
         }
     }
@@ -5344,6 +5394,18 @@ impl Wardrobe {
         }
     }
 
+    // A None preview can be cancelled. Only hold the hashes from the committed base.
+    fn commit_none(&mut self, g: &Game<'_>, who: ScriptHandle, c: Choice, base: &[Item]) {
+        let Choice::ClearKind(kind) = c else { return };
+        if !face_or_ear_piercing(kind) { return; }
+        let Some(model) = g.ped_from_handle(who).and_then(|p| p.model().ok()) else { return };
+        for it in base {
+            if self.piece_kind_of(it.hash) == Some(kind) {
+                self.wardrobe_holds.take_off(g, model.hash(), it.hash);
+            }
+        }
+    }
+
     // Only committing a specific piece lifts the hold. Browsing or wearing a saved
     // look must not release unrelated items from the same outfit.
     fn commit_piece(&mut self, g: &Game<'_>, who: ScriptHandle, c: Choice, preview: Option<&[Item]>) {
@@ -5374,7 +5436,9 @@ impl Wardrobe {
         if !self.preview_on {
             let (items, what) = (self.with(&base, c), format!("Wearing: {}", self.label(c)));
             self.commit_piece(g, who, c, None);
-            self.change(g, who, &base, items, what);
+            if self.change(g, who, &base, items, what) {
+                self.commit_none(g, who, c, &base);
+            }
             return Ok(());
         }
         if self.use_shop_screen() {
@@ -5663,11 +5727,13 @@ impl Wardrobe {
                             .or_else(|| catalog::kind_of_piece_fast(w.hash))
                             == Some(kh)
                     });
-                    (String::from("Stock"), is_stock, false)
+                    (String::from(if face_or_ear_piercing(kh) { "Remove" } else { "Stock" }), is_stock, false)
                 }
             };
             let base_name = shop.names.get(i).map_or(self.label(c), |n| n.as_str());
-            let name = if fav { format!("* {}", clean(base_name)) } else { clean(base_name) };
+            let name = if matches!(c, Choice::ClearKind(k) if face_or_ear_piercing(k)) {
+                lang::tr(base_name)
+            } else if fav { format!("* {}", clean(base_name)) } else { clean(base_name) };
             rows.push(format!("{name}\t{}\t{}", lang::tr(&detail), u8::from(worn)));
         }
         let (mut style, mut about) = (String::new(), String::new());
@@ -5689,6 +5755,7 @@ impl Wardrobe {
                     about = format!("{}{fav_tag}\n{desc}", self.code(piece.hash, &piece.raw));
                 }
                 Choice::Set(k) => about = self.code(self.sets[k].hash, &self.sets[k].raw),
+                Choice::ClearKind(k) if face_or_ear_piercing(k) => about = String::from("Remove"),
                 Choice::ClearKind(_) => {
                     about = String::from("Return to the character's default stock skin tone (Lucia / Jason).");
                 }
@@ -5745,6 +5812,7 @@ impl Wardrobe {
                     .filter(|&i| match p.list[i] {
                         Choice::Piece(k, _) => matches(&self.pieces[k].haystack, &text),
                         Choice::Set(k) => matches(&self.sets[k].haystack, &text),
+                        Choice::ClearKind(k) if face_or_ear_piercing(k) => matches(&lang::tr("None"), &text),
                         Choice::ClearKind(_) => matches("default stock skin tone reset", &text),
                     })
                     .collect();
@@ -5773,6 +5841,7 @@ impl Wardrobe {
                 let prev_base = p.base.clone();
                 let (who, mut items) = (p.who, self.with(&prev_base, c));
                 self.decent(g, who, &mut items);
+                self.commit_none(g, who, c, &prev_base);
                 self.commit_piece(g, who, c, Some(&items));
                 self.record_body_hair_edit(g, who, &prev_base, &items);
                 self.record_live_profile_edit(g, who, &items);
@@ -5964,6 +6033,7 @@ impl Wardrobe {
                     let c = p.list[p.pos];
                     let mut items = self.with(&p.base, c);
                     self.decent(g, p.who, &mut items);
+                    self.commit_none(g, p.who, c, &p.base);
                     self.commit_piece(g, p.who, c, Some(&items));
                     self.record_body_hair_edit(g, p.who, &p.base, &items);
                     self.record_live_profile_edit(g, p.who, &items);
@@ -6946,6 +7016,15 @@ impl Wardrobe {
                     self.profiles.leads[slot].staged.stage_add(it, body_kind, &[]);
                 }
             }
+            Choice::ClearKind(kh) if face_or_ear_piercing(kh) => {
+                // Include the last seen outfit, even when no edits are staged yet.
+                for it in self.target_items(g).unwrap_or_default() {
+                    if self.piece_kind_of(it.hash) == Some(kh) {
+                        self.profiles.leads[slot].staged.stage_remove(it.hash);
+                        self.wardrobe_holds.take_off(g, model, it.hash);
+                    }
+                }
+            }
             Choice::ClearKind(kh) => {
                 let existing: Vec<Item> = self.profiles.leads[slot]
                     .staged
@@ -6978,6 +7057,9 @@ impl Wardrobe {
         let who_name = if slot == 0 { "Jason" } else { "Lucia" };
         let model = self.lead_model_for(slot).hash();
         let kind_opt = self.piece_kind_of(hash);
+        if self.is_piercing_hash(hash) {
+            self.wardrobe_holds.take_off(g, model, hash);
+        }
         self.profiles.leads[slot].staged.stage_remove(hash);
         if let Some(kind) = kind_opt.filter(|&k| body_hair::is_body_hair_kind(k)) {
             let by_hash = &self.by_hash;
@@ -10324,7 +10406,9 @@ impl Wardrobe {
                 self.native_committed = Some((model, filtered.clone()));
             }
             wardrobe_native::set_label(wardrobe_native::leaf_hash(cat, idx), clean_lbl);
-            let _ = self.change(g, who, effective_base, filtered, what);
+            if self.change(g, who, effective_base, filtered, what) && self.is_piercing_hash(item.hash) {
+                self.wardrobe_holds.take_off(g, model, item.hash);
+            }
             return;
         }
 
@@ -11160,25 +11244,11 @@ impl MenuHandler for Wardrobe {
             Event::Selected { page: WORN, row } => {
                 if let Some(&item) = self.worn.get(row) {
                     let label = self.pieces[self.by_hash[&item.hash]].label.clone();
-                    if let Some(slot) = self.offline_slot {
-                        self.stage_remove_for_offline(g, slot, item.hash, &label);
+                    if self.take_off_item(g, item, &label, format!("Took off: {label}"))? {
                         self.worn.remove(row);
+                        self.body_items.retain(|i| i.hash != item.hash);
                         if let Some(p) = menu.page_mut() {
-                            let mut rows = p.rows.clone();
-                            rows.remove(row);
-                            p.set_rows(rows);
-                        }
-                    } else {
-                        let what = format!("Took off: {label}");
-                        let (who, now) = self.current(g)?;
-                        let items: Vec<Item> = now.iter().copied().filter(|i| i.hash != item.hash).collect();
-                        if self.change(g, who, &now, items, what) {
-                            self.worn.remove(row);
-                            if let Some(p) = menu.page_mut() {
-                                let mut rows = p.rows.clone();
-                                rows.remove(row);
-                                p.set_rows(rows);
-                            }
+                            p.set_rows(self.worn_actions());
                         }
                     }
                 }
@@ -11610,6 +11680,68 @@ mod tests {
             body,
             source: None,
         }
+    }
+
+    #[test]
+    fn wearing_now_includes_face_and_ear_items_without_reclassifying_the_body() {
+        let mut w = Wardrobe::default();
+        let kinds = [0xDF1E_409B, 0x5C24_26FA, 0xC003_799B, 0x0F32_7CC6, 0x3F69_BB8E, 0x93D0_787E, 0xCC22_98F7];
+        for k in kinds {
+            w.pieces.push(piece(k, k, true, Slot::Body));
+        }
+        w.pieces.push(piece(1, 0x7C50_AD43, true, Slot::Body));
+        w.pieces.push(piece(2, 0x1234, false, Slot::Top));
+        w.by_hash = w.pieces.iter().enumerate().map(|(i, p)| (p.hash, i)).collect();
+        let items = kinds.into_iter().chain([1, 2, 3]).map(|hash| Item { hash, variant: 7 }).collect();
+        w.index_worn(items);
+        assert_eq!(w.worn.iter().map(|i| i.hash).collect::<Vec<_>>(), [kinds.as_slice(), &[2]].concat());
+        assert_eq!(w.body_items.iter().map(|i| i.hash).collect::<Vec<_>>(), [kinds.as_slice(), &[1, 3]].concat());
+        for k in kinds {
+            assert!(w.is_identity_hash(k));
+            assert!(!w.is_body_only_identity_hash(k));
+            assert_eq!(anchor::anchor_priority(k, false), None);
+            assert_eq!(anchor::anchor_priority(k, true), None);
+        }
+    }
+
+    #[test]
+    fn none_clears_only_one_piercing_kind_and_holds_are_per_piece_and_lead() {
+        let mut w = Wardrobe::default();
+        let nose = 0x01C2_6B79;
+        let brow = 0x1CFB_2342;
+        let kind = 0xDF1E_409B;
+        w.pieces = vec![piece(nose, kind, true, Slot::Body), piece(brow, 0x5C24_26FA, true, Slot::Body)];
+        w.pieces[0].kind = "Piercings / Face / Nose";
+        w.pieces[1].kind = "Piercings / Face / Right brow";
+        w.by_hash = w.pieces.iter().enumerate().map(|(i, p)| (p.hash, i)).collect();
+        w.kind = Some(w.pieces[0].kind.into());
+        for group in [Group::OwnBody, Group::Body] {
+            w.group = group;
+            w.shown = vec![0, 1];
+            assert_eq!(w.piercing_list_kind(), None);
+            w.shown = vec![0];
+            assert_eq!(w.piercing_list_kind(), Some(kind));
+        }
+        let saved = [nose, brow].map(|hash| Item { hash, variant: 1 });
+        w.index_worn(saved.to_vec());
+        let rows = w.worn_actions();
+        assert_eq!(rows[0].label, "Nose");
+        assert_eq!(rows[1].label, "Right brow");
+        assert_eq!(rows[2].label, "Body editor");
+        assert_eq!(w.body_piece_page().unwrap().rows[3].label, "Remove");
+        let choice = Choice::ClearKind(kind);
+        assert_eq!(w.label(choice), "None");
+        let preview = w.with(&saved, choice);
+        assert_eq!(preview.as_slice(), &saved[1..]);
+        let model = LEAD_MAN.hash();
+        assert!(!w.wardrobe_holds.blocks(model, &saved));
+        assert!(w.wardrobe_holds.update(model, nose, true, "test"));
+        let mut restore = saved.to_vec();
+        w.wardrobe_holds.filter(model, &mut restore);
+        assert_eq!(restore, preview);
+        assert!(!w.wardrobe_holds.blocks(LEAD_WOMAN.hash(), &saved));
+        assert!(w.wardrobe_holds.update(model, nose, false, "test"));
+        assert!(!w.wardrobe_holds.blocks(model, &saved));
     }
 
     #[test]

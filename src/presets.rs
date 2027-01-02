@@ -1701,7 +1701,13 @@ impl Wardrobe {
                 viper::log!(
                     "appearance: removed {worn} worn earring/piercing piece(s) ({from_saved} from the saved profile and pinned preset)"
                 );
-                let _ = self.change_to(g, who, &now, kept, format!("Removed {worn} earring/piercing piece(s)"), None);
+                if self.change_to(g, who, &now, kept, format!("Removed {worn} earring/piercing piece(s)"), None) {
+                    for it in now {
+                        if self.is_piercing_hash(it.hash) {
+                            self.wardrobe_holds.take_off(g, model, it.hash);
+                        }
+                    }
+                }
                 return;
             }
         }
