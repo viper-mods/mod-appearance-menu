@@ -396,7 +396,7 @@ impl Wardrobe {
             g.when(LOAD_MS, move |_| fast::is_loaded(o), move |g, loaded| {
                 let still = this.upgrade().is_some_and(|w| w.try_borrow().is_ok_and(|w| wanted(&w, &ready.want)));
                 if still && loaded && g.ped_from_handle(who).is_some() {
-                    let ok = fast::apply(o, who);
+                    let ok = fast::apply_pending(g, &this, o, who, &ready.items, "other character");
                     viper::log!("other: {} of {} pieces, {ok}", ready.items.len(), ready.want.len());
                     show_soon(g, this.clone(), who);
                 } else if still {

@@ -994,7 +994,7 @@ impl State {
         }
     }
 
-    fn put_on_again(&mut self, g: &Game<'_>) {
+    fn put_on_again(&mut self, g: &Game<'_>, owner: &crate::WardrobeRef) {
         let now = g.now_ms();
         for a in &mut self.active {
             // A copy is changed before it is worn: putting it on again only risks losing it.
@@ -1011,7 +1011,7 @@ impl State {
                 a.again = None;
                 // Not worn for a moment is no reason to let go.
                 a.until = a.until.max(now + STREAM_MS + FREE_MS);
-                if a.times < AGAIN_MOST && put_on_again(g, a.who, a.piece).is_some() {
+                if a.times < AGAIN_MOST && put_on_again(g, a.who, a.piece, owner.clone()).is_some() {
                     a.times += 1;
                 }
             }
@@ -1158,7 +1158,7 @@ fn key_of(b: &[u8]) -> u64 {
 }
 
 /// The piece off for a moment, then on again.
-fn put_on_again(g: &Game<'_>, who: ScriptHandle, piece: u32) -> Option<()> {
+fn put_on_again(g: &Game<'_>, who: ScriptHandle, piece: u32, owner: crate::WardrobeRef) -> Option<()> {
     let ped = g.ped_from_handle(who)?;
     let o = Outfit::of(g, &ped).ok()?;
     let items = o.items(g);
@@ -1177,11 +1177,11 @@ fn put_on_again(g: &Game<'_>, who: ScriptHandle, piece: u32) -> Option<()> {
     };
     // Both stay asked for until the end, so that the changed model isn't unloaded.
     g.when(STREAM_MS, move |_| fast::is_loaded(with) && fast::is_loaded(without), move |g, ok| {
-        let ok = ok && g.ped_from_handle(who).is_some() && fast::apply(without, who);
+        let ok = ok && fast::apply_pending(g, &owner, without, who, &rest, "mesh refresh");
         viper::log!("mesh: putting the piece on again: {ok}");
         g.after(OFF_MS, move |g| {
             if ok && g.ped_from_handle(who).is_some() {
-                fast::apply(with, who);
+                fast::apply_pending(g, &owner, with, who, &items, "mesh refresh");
             }
             g.after(FREE_MS, move |g| {
                 with.release(g);
@@ -1258,7 +1258,7 @@ pub fn shaped(state: &Shared, pieces: &[u32]) -> bool {
 }
 
 /// Puts `file`'s shape on a piece for as long as `who` wears it.
-pub fn wear(g: &Game<'_>, state: &Shared, m: &Model<'_>, piece: u32, variant: u32, who: ScriptHandle) -> Result<(), &'static str> {
+pub fn wear(g: &Game<'_>, state: &Shared, m: &Model<'_>, piece: u32, variant: u32, who: ScriptHandle, owner: crate::WardrobeRef) -> Result<(), &'static str> {
     let label = m.label;
     let mut whole = 0;
     let mut mesh = match m.file {
@@ -1372,7 +1372,7 @@ pub fn wear(g: &Game<'_>, state: &Shared, m: &Model<'_>, piece: u32, variant: u3
             s.rowed = now;
             s.fill_rows(g);
         }
-        s.put_on_again(g);
+        s.put_on_again(g, &owner);
         if s.active.is_empty() {
             s.running = false;
             return Ok(Flow::Stop);

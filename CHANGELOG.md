@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.1.5-beta.4
+
+- The fixer now catches owned piercings missing from the wardrobe catalog. Presets, pins and staged edits respect the fix.
+- Pieces removed by the fixer stay off for that character until you select them again. Updated versions of Outfit Tools and Appearance Menu share these choices. Saved looks stay unchanged.
+- Last Result checks the live outfit again after 3 and 10 seconds. The log identifies pieces added by automatic restores and why.
+
 ## v2.1.5-beta.3
 
 - Fixed a movement lock after closing the menu. New keyboard or controller inputs no longer prolong the block, and held menu buttons can only delay movement briefly.

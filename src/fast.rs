@@ -143,6 +143,30 @@ pub fn is_loaded(o: Outfit) -> bool {
     unsafe { raw::call(&cmd::OUTFIT_REQUEST_IS_LOADED, &a, 1) }.bool()
 }
 
+/// Called at delivery time, including retries and auxiliary two-step redresses.
+pub(crate) fn apply_checked(
+    g: &Game<'_>, wardrobe: &crate::Wardrobe, outfit: Outfit, who: ScriptHandle, items: &[Item], reason: &str,
+) -> bool {
+    let Some(ped) = g.ped_from_handle(who) else { return false };
+    let Ok(model) = ped.model() else { return false };
+    if wardrobe.wardrobe_holds.blocks(model.hash(), items) {
+        viper::log!("appearance: cancelled stale {reason} after wardrobe fix");
+        return false;
+    }
+    let before = crate::Wardrobe::snapshot_outfit_items(g, &ped);
+    if !apply(outfit, who) { return false; }
+    for item in items.iter().filter(|i| !before.as_ref().is_some_and(|b| b.contains(i))) {
+        viper::log!("appearance: applied {:08X}:{:08X} model={:016X} reason={reason}", item.hash, item.variant, model.hash());
+    }
+    true
+}
+
+pub(crate) fn apply_pending(
+    g: &Game<'_>, owner: &crate::WardrobeRef, outfit: Outfit, who: ScriptHandle, items: &[Item], reason: &str,
+) -> bool {
+    owner.upgrade().is_some_and(|rc| rc.try_borrow().is_ok_and(|w| apply_checked(g, &w, outfit, who, items, reason)))
+}
+
 /// Dresses the ped in a loaded outfit; it changes over the next frames.
 pub fn apply(o: Outfit, ped: ScriptHandle) -> bool {
     let _own = crate::fallback_guard::OwnApplyGuard::enter();

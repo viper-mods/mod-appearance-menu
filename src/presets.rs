@@ -1215,7 +1215,7 @@ impl Wardrobe {
     }
 
     /// Reads a ped's live outfit items once (1× `OUTFIT_LOCK`), releasing the handle immediately.
-    fn snapshot_outfit_items(g: &Game<'_>, ped: &viper::Ped<'_>) -> Option<Vec<viper::appearance::Item>> {
+    pub(crate) fn snapshot_outfit_items(g: &Game<'_>, ped: &viper::Ped<'_>) -> Option<Vec<viper::appearance::Item>> {
         let o = viper::appearance::Outfit::of(g, ped).ok()?;
         let items = o.items(g);
         o.release(g);
@@ -1273,7 +1273,8 @@ impl Wardrobe {
         if !self.preset_pins[slot].is_empty() && staged_preset.as_deref() != Some(self.preset_pins[slot].as_str()) {
             self.pin_paused_for[slot] = Some(who);
         }
-        let target = self.apply_cbbe_compat_filter(current_items, target);
+        let mut target = self.apply_cbbe_compat_filter(current_items, target);
+        self.wardrobe_holds.saved(g, model.hash(), &mut target);
         let want: Vec<viper::appearance::Item> = target.iter().copied().filter(|t| !refused.contains(t)).collect();
         let same = current_items.len() == want.len()
             && want.iter().all(|t| current_items.iter().any(|c| c.hash == t.hash && c.variant == t.variant));
@@ -1397,7 +1398,8 @@ impl Wardrobe {
             self.preserve_tattoos_onto(current_items, &mut full);
             full
         };
-        let target = self.apply_cbbe_compat_filter(current_items, target);
+        let mut target = self.apply_cbbe_compat_filter(current_items, target);
+        self.wardrobe_holds.saved(g, model.hash(), &mut target);
         if target.is_empty() {
             return false;
         }
@@ -1458,7 +1460,8 @@ impl Wardrobe {
                 target = updated;
             }
         }
-        let target = self.apply_cbbe_compat_filter(current_items, target);
+        let mut target = self.apply_cbbe_compat_filter(current_items, target);
+        self.wardrobe_holds.saved(g, model.hash(), &mut target);
         let want: Vec<viper::appearance::Item> = target.iter().copied().filter(|t| !refused.contains(t)).collect();
         let same = current_items.len() == want.len()
             && want.iter().all(|t| current_items.iter().any(|c| c.hash == t.hash && c.variant == t.variant));

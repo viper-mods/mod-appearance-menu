@@ -7,6 +7,7 @@
 extern crate alloc;
 
 mod about;
+mod wardrobe_hold;
 mod anchor;
 mod lang;
 mod animal;
@@ -249,6 +250,16 @@ fn register(m: &mut Mod) {
         ..Wardrobe::default()
     };
     let wardrobe = Rc::new_cyclic(|this| RefCell::new(Wardrobe { this: this.clone(), ..wardrobe }));
+    let peer = wardrobe.clone();
+    m.on(wardrobe_hold::EVENT, move |g, event| {
+        if event.sender == "viper-outfit-lock" {
+            let mut w = peer.borrow_mut();
+            if let Some(model) = w.wardrobe_holds.receive(g, &event.args, "Outfit Tools") {
+                w.check_saved_look(g, model);
+            }
+        }
+        Ok(())
+    });
     m.menu(Key::F8, SharedMenu(wardrobe.clone()));
     for i in 0..5 {
         let w = wardrobe.clone();
@@ -282,7 +293,7 @@ fn register(m: &mut Mod) {
                 }
                 let plan = leg.borrow_mut().tick(g);
                 if let Some(plan) = plan {
-                    holster::run(g, leg.clone(), plan);
+                    holster::run(g, leg.clone(), plan, Rc::downgrade(&w));
                 }
                 Ok(Flow::Continue)
             }));
@@ -320,6 +331,7 @@ fn register(m: &mut Mod) {
             install_post_bbc();
         }
         if let Ok(mut w) = w_pin.try_borrow_mut() {
+            w.wardrobe_holds.load(g);
             w.read_presets(g);
             w.read_favorites(g);
             w.read_body_details(g);
@@ -357,6 +369,7 @@ fn register(m: &mut Mod) {
         let w_wd = w_pin.clone();
         g.every(250, move |g| perf::time(perf::Probe::Timers, || {
             if let Ok(mut w) = w_wd.try_borrow_mut() {
+                w.recheck_wardrobe(g);
                 w.fallback_watchdog_tick(g);
             }
             Ok(Flow::Continue)
@@ -594,6 +607,12 @@ impl SharedMenu {
     fn tick_inner(&mut self, g: &Game<'_>, menu: &mut Menu) {
         let mut w = self.0.borrow_mut();
         w.flush_sliders_if_due(g);
+        if w.result_dirty && menu.page().is_some_and(|p| p.id == KEEP) {
+            if let Ok(rows) = w.keep_page_rows(g) {
+                if let Some(page) = menu.page_mut() { page.set_rows(rows); }
+                w.result_dirty = false;
+            }
+        }
         // Rows can change without input (progress, live values): redraw the screen page.
         if w.shop.is_none() && w.screen.is_shown() {
             let _ = w.show_page_on_screen(g, menu, false);
@@ -1092,8 +1111,13 @@ enum SliderPresetRow {
 
 const SLIDER_PRESET_SAVE_LABEL: &str = "Save current sliders as CBBE Preset";
 
+type WardrobeRef = Weak<RefCell<Wardrobe>>;
+
 #[derive(Default)]
 struct Wardrobe {
+    wardrobe_holds: wardrobe_hold::Holds,
+    wardrobe_result: String,
+    result_dirty: bool,
     this: Weak<RefCell<Wardrobe>>,
     pieces: Vec<Piece>,
     by_hash: BTreeMap<u32, usize>,
@@ -3984,6 +4008,53 @@ impl Wardrobe {
         );
     }
 
+    fn check_saved_look(&mut self, g: &Game<'_>, model: u64) {
+        let slot = usize::from(model == LEAD_WOMAN.hash());
+        let path = &self.preset_pins[slot];
+        if !path.is_empty() {
+            if let Some(pin) = self.preset(g, path) {
+                self.wardrobe_holds.warn(g, model, &pin.items);
+            }
+        }
+        for p in &self.presets {
+            if p.model == model || p.model == 0 {
+                self.wardrobe_holds.warn(g, model, &p.items);
+            }
+        }
+        if let Some((m, items)) = &mut self.native_committed {
+            if *m == model { self.wardrobe_holds.filter(model, items); }
+        }
+        self.persist_steady = [None, None];
+    }
+
+    fn recheck_wardrobe(&mut self, g: &Game<'_>) {
+        if self.wardrobe_holds.checks.iter().all(Option::is_none) { return; }
+        let Ok(me) = g.player() else { return };
+        let Ok(model) = me.model() else { return };
+        let Some(sec) = self.wardrobe_holds.due(model.hash(), g.now_ms()) else { return };
+        let key = fav_key_for(model, self.fav_lead_slot(model));
+        let listed = keep::listed(key);
+        let live = Self::snapshot_outfit_items(g, &me);
+        self.wardrobe_result = match live {
+            Some(items) if !listed.is_empty() && !items.is_empty() => {
+                let d = self.diagnose_wardrobe_save(key, model.hash(), &items, &listed, &keep::owned());
+                if !d.is_clean() {
+                    let labels: Vec<_> = d.blockers.iter().map(|b| {
+                        self.wardrobe_holds.label(model.hash(), b.item.hash, &b.label)
+                    }).collect();
+                    format!("{sec}s: blocked: {}", labels.join(", "))
+                } else if d.audit.iter().any(|i| i.wearable) {
+                    format!("{sec}s: saveable")
+                } else {
+                    format!("{sec}s: bare")
+                }
+            }
+            _ => format!("{sec}s: wardrobe unavailable"),
+        };
+        self.result_dirty = true;
+        viper::log!("appearance: wardrobe {}", self.wardrobe_result);
+    }
+
     fn diagnose_wardrobe_save_notify(&mut self, g: &Game<'_>) -> Result<()> {
         let Some(key) = self.keeper(g) else { return Ok(()) };
         let Ok(me) = g.player() else { return Ok(()) };
@@ -4033,10 +4104,17 @@ impl Wardrobe {
             items
         })?;
         let (listed, owned) = (keep::listed(key), keep::owned());
+        if listed.is_empty() {
+            let msg = String::from("Wardrobe catalog unavailable. Try again later.");
+            self.wardrobe_result = msg.clone();
+            self.notify_wardrobe_save(g, msg.clone());
+            return Ok(msg);
+        }
         let diag = self.diagnose_wardrobe_save(key, model.hash(), &live_items, &listed, &owned);
         Self::log_wardrobe_save_audit(model.hash(), &diag);
         if diag.is_clean() {
             let msg = lang::tr("Outfit is already ready to save in the wardrobe.");
+            self.wardrobe_result = msg.clone();
             self.notify_wardrobe_save(g, msg.clone());
             return Ok(msg);
         }
@@ -4069,6 +4147,8 @@ impl Wardrobe {
 
         let stripped_total =
             plan.strip_anchors.len() + plan.strip_restricted.len() + plan.strip_non_saveable.len();
+        self.wardrobe_holds.fix(g, model.hash(), &live_items, plan.cleaned_items.as_deref().unwrap_or(&live_items));
+        self.check_saved_look(g, model.hash());
         if let Some(cleaned) = plan.cleaned_items {
             if !plan.strip_anchors.is_empty() {
                 self.anchors.clear_attached(model.hash());
@@ -4092,12 +4172,8 @@ impl Wardrobe {
                 self.native_preview_base = Some((who, cleaned.clone()));
                 self.native_committed = Some((model.hash(), cleaned.clone()));
             }
-            let _ = self.change(
-                g,
-                who,
-                &live_items,
-                cleaned,
-                String::from("Fixed outfit for wardrobe save"),
+            let _ = self.change_from_restore(
+                g, who, &live_items, cleaned, String::from("Fixed outfit for wardrobe save"), None,
             );
         }
 
@@ -4118,6 +4194,7 @@ impl Wardrobe {
                 "Wardrobe save fixed: saved {saved}, removed {stripped_total}"
             ))
         };
+        self.wardrobe_result = summary.clone();
         self.notify_wardrobe_save(g, summary.clone());
         Ok(summary)
     }
@@ -4160,7 +4237,9 @@ impl Wardrobe {
             self.fallback_watchdog = wd;
         }
         let label = self.item_display_label(hash);
-        let _ = self.change(g, who, &live_items, cleaned, format!("Removed {label}"));
+        self.wardrobe_holds.fix(g, model.hash(), &live_items, &cleaned);
+        self.check_saved_look(g, model.hash());
+        let _ = self.change_from_restore(g, who, &live_items, cleaned, format!("Removed {label}"), None);
         Ok(())
     }
 
@@ -4208,6 +4287,8 @@ impl Wardrobe {
         };
         rows.push(Row::action("Diagnose wardrobe save blockers").detail(diag_detail).description(diag_desc));
         does.push(KeepRow::Diagnose);
+        rows.push(Row::action("Last Result").detail(self.wardrobe_result.clone()).description(self.wardrobe_result.clone()));
+        does.push(KeepRow::Nothing);
 
         let mut loose = 0;
         let mut shown_hashes: BTreeSet<u32> = BTreeSet::new();
@@ -4616,6 +4697,9 @@ impl Wardrobe {
     /// Sends a change of clothes. One that is still loading is dropped: the newest wins.
     fn dress(&mut self, g: &Game<'_>, mut job: Job) -> Result<()> {
         self.decent(g, job.who, &mut job.items);
+        let model = g.ped_from_handle(job.who).ok_or(Error::EntityGone)?.model()?;
+        self.wardrobe_holds.saved(g, model.hash(), &mut job.items);
+        if job.items.is_empty() { return Err(Error::Refused("No pieces left to apply")); }
         self.job += 1;
         self.busy = None;
         let id = self.job;
@@ -4805,7 +4889,8 @@ impl Wardrobe {
     /// `ItemRef` hover settles).
     fn show(&mut self, g: &Game<'_>, job: Job, ready: fast::Ready, asked: u64) -> Result<()> {
         let skipped = ready.want.len() - ready.items.len();
-        if !fast::apply(ready.outfit, job.who) {
+        // A peer can fix the outfit while this request is in flight.
+        if !fast::apply_checked(g, self, ready.outfit, job.who, &ready.items, &job.what) {
             ready.outfit.release(g);
             return Err(Error::EntityGone);
         }
@@ -4900,7 +4985,7 @@ impl Wardrobe {
                     }
                 }
                 if early {
-                    fast::apply(outfit, who);
+                    fast::apply_checked(g, &w, outfit, who, &check_log, &format!("retry {what}"));
                 }
             }
             Ok(())
@@ -5052,6 +5137,13 @@ impl Wardrobe {
         if let Some(attached) = self.ensure_anchor_on_target(g, who, old, &mut items) {
             if let Some(model) = g.ped_from_handle(who).and_then(|p| p.model().ok()) {
                 self.anchors.record_attached(model.hash(), attached);
+            }
+        }
+        if let Some(model) = g.ped_from_handle(who).and_then(|p| p.model().ok()) {
+            let held = self.wardrobe_holds.blocks(model.hash(), &items);
+            self.wardrobe_holds.saved(g, model.hash(), &mut items);
+            if held && !record_hair && items.len() == old.len() && items.iter().all(|i| old.contains(i)) {
+                return false;
             }
         }
         self.forget_next(g);
@@ -5252,6 +5344,25 @@ impl Wardrobe {
         }
     }
 
+    // Only committing a specific piece lifts the hold. Browsing or wearing a saved
+    // look must not release unrelated items from the same outfit.
+    fn commit_piece(&mut self, g: &Game<'_>, who: ScriptHandle, c: Choice, preview: Option<&[Item]>) {
+        let Choice::Piece(k, _) = c else { return };
+        let Some(model) = g.ped_from_handle(who).and_then(|p| p.model().ok()) else { return };
+        let hash = self.pieces[k].hash;
+        if self.wardrobe_holds.blocks(model.hash(), &[Item { hash, variant: 0 }]) {
+            self.wardrobe_holds.wear(g, model.hash(), hash);
+            if let Some(items) = preview {
+                // The held piece was omitted from the preview. Send it now without
+                // closing the shop or discarding its current selection.
+                let job = Job { who, items: items.to_vec(), what: format!("Wearing: {}", self.label(c)), preset: None, silent: true };
+                if let Err(e) = self.dress(g, job) {
+                    say(g, &format!("Cannot wear this piece: {e}"));
+                }
+            }
+        }
+    }
+
     /// Wears `list[pos]`, opens a preview of it, or stages it when targeting an offline protagonist.
     fn choose(&mut self, g: &Game<'_>, menu: &mut Menu, list: Vec<Choice>, pos: usize) -> Result<()> {
         let c = list[pos];
@@ -5262,6 +5373,7 @@ impl Wardrobe {
         let (who, base) = self.current(g)?;
         if !self.preview_on {
             let (items, what) = (self.with(&base, c), format!("Wearing: {}", self.label(c)));
+            self.commit_piece(g, who, c, None);
             self.change(g, who, &base, items, what);
             return Ok(());
         }
@@ -5402,7 +5514,7 @@ impl Wardrobe {
                     keep_maps: m.keep_maps,
                     copy: None,
                 };
-                if let Err(e) = mesh::wear(g, &self.mesh, &model, hash, variant, who) {
+                if let Err(e) = mesh::wear(g, &self.mesh, &model, hash, variant, who, self.this.clone()) {
                     let _ = g.notify(&lang::tr(&mesh::why(&m.name, e)));
                     viper::log!("custom: {}: {e}", m.name);
                 }
@@ -5661,6 +5773,7 @@ impl Wardrobe {
                 let prev_base = p.base.clone();
                 let (who, mut items) = (p.who, self.with(&prev_base, c));
                 self.decent(g, who, &mut items);
+                self.commit_piece(g, who, c, Some(&items));
                 self.record_body_hair_edit(g, who, &prev_base, &items);
                 self.record_live_profile_edit(g, who, &items);
                 if let Choice::Piece(k, v) = c {
@@ -5851,6 +5964,7 @@ impl Wardrobe {
                     let c = p.list[p.pos];
                     let mut items = self.with(&p.base, c);
                     self.decent(g, p.who, &mut items);
+                    self.commit_piece(g, p.who, c, Some(&items));
                     self.record_body_hair_edit(g, p.who, &p.base, &items);
                     self.record_live_profile_edit(g, p.who, &items);
                     if let Choice::Piece(k, v) = c {
@@ -6801,6 +6915,7 @@ impl Wardrobe {
                     .map(|it| it.hash)
                     .collect();
                 let body_kind = is_body_piece.then_some(kind_hash);
+                self.wardrobe_holds.wear(g, model, item.hash);
                 self.profiles.leads[slot].staged.stage_add(item, body_kind, &conflicts);
                 if body_hair::is_body_hair_kind(kind_hash) {
                     let by_hash = &self.by_hash;
@@ -7209,6 +7324,7 @@ impl Wardrobe {
             w.other = now;
             let (who, base) = r?;
             let (items, what) = (w.with(&base, c), format!("Wearing: {}", w.label(c)));
+            w.commit_piece(g, who, c, None);
             w.change(g, who, &base, items, what);
             Ok(())
         })
@@ -10100,6 +10216,8 @@ impl Wardrobe {
             return;
         }
         if wardrobe_native::take_external_commit() {
+            // Other tabs report a selection but do not identify its piece.
+            // Do not mistake a restored look for an explicit individual equip.
             self.native_committed = None;
             self.native_preview_base = None;
         }
@@ -10249,6 +10367,7 @@ impl Wardrobe {
         let clean_lbl = label.strip_prefix("[Worn] ").unwrap_or(label);
         let what = format!("Wardrobe: {clean_lbl}{style_suffix}");
         if commit {
+            self.wardrobe_holds.wear(g, model, item.hash);
             self.native_preview_base = Some((who, filtered.clone()));
             if model != 0 {
                 self.native_committed = Some((model, filtered.clone()));

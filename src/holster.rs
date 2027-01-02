@@ -386,7 +386,7 @@ impl LegHolster {
 
 /// Dresses the player in `items`, then runs `then` with whether they are worn (given up after
 /// [`STEP_MS`]).
-fn dress(g: &Game<'_>, items: Vec<Item>, then: impl FnOnce(&Game<'_>, bool) + 'static) {
+fn dress(g: &Game<'_>, items: Vec<Item>, owner: crate::WardrobeRef, then: impl FnOnce(&Game<'_>, bool) + 'static) {
     let (Ok(me), Ok(ready)) = (g.player(), crate::fast::prepare(g, &items)) else {
         then(g, false);
         return;
@@ -404,7 +404,7 @@ fn dress(g: &Game<'_>, items: Vec<Item>, then: impl FnOnce(&Game<'_>, bool) + 's
         STEP_MS,
         move |g| {
             if !sent && crate::fast::is_loaded(o) {
-                sent = crate::fast::apply(o, who);
+                sent = crate::fast::apply_pending(g, &owner, o, who, &took, "holster refresh");
             }
             sent && g.ped_from_handle(who).is_some_and(|p| crate::fast::wears(g, &p, &took))
         },
@@ -425,16 +425,16 @@ fn dress(g: &Game<'_>, items: Vec<Item>, then: impl FnOnce(&Game<'_>, bool) + 's
 /// Runs a plan: the belts whose tags change come off, the tags change, the belts go back on (the
 /// game applies a model's tags when the piece is put on and takes them away when it comes off, so
 /// a tag must not change while its piece is worn). If the belts don't come off, nothing changes.
-pub fn run(g: &Game<'_>, leg: Rc<RefCell<LegHolster>>, plan: Plan) {
+pub fn run(g: &Game<'_>, leg: Rc<RefCell<LegHolster>>, plan: Plan, owner: crate::WardrobeRef) {
     let full = plan.full.clone();
     let without = plan.without.clone();
-    dress(g, without, move |g, off| {
+    dress(g, without, owner.clone(), move |g, off| {
         if off {
             leg.borrow_mut().switch(&plan);
         } else {
             viper::log!("holster: the belt didn't come off; the hip tags stay as they are");
         }
         let leg2 = leg.clone();
-        dress(g, full, move |_, _| leg2.borrow_mut().done());
+        dress(g, full, owner, move |_, _| leg2.borrow_mut().done());
     });
 }

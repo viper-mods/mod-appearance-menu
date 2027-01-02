@@ -645,6 +645,11 @@ pub fn classify_wardrobe_save_item(
     {
         return Some(SaveBlockerKind::Restricted);
     }
+    // Inventory ownership lets the ped wear a piercing. Saving also requires
+    // membership in this protagonist's wardrobe, even when the DB row exists.
+    if !listed && kind_hash.is_some_and(crate::anchor::is_piercing_kind) {
+        return Some(SaveBlockerKind::NonSaveable);
+    }
     if owned && (listed || db.has_row) && kept_style_matches {
         return None;
     }
@@ -1461,6 +1466,43 @@ mod tests {
         let said = |i: usize| rd::<u32>(rd::<usize>(labels + i * UI_LABEL + 8).unwrap()).unwrap();
         assert_eq!((said(0), said(1)), (99, 55), "its own name, the rest as its like's");
         assert_eq!(rd::<u32>(text), Some(55), "the like keeps its name");
+    }
+
+    #[test]
+    fn owned_piercings_need_a_wardrobe_listing() {
+        let db = ItemDbStatus::from_raw(true, 0, Some(0x0C1E_65EE), true);
+        for (h, k) in [(0x01C2_6B79, 0xDF1E_409B), (0x1CFB_2342, 0x5C24_26FA)] {
+            assert_eq!(classify_wardrobe_save_item(h, Some(k), db, false, true, false, true, true),
+                       Some(SaveBlockerKind::NonSaveable));
+            assert_eq!(classify_wardrobe_save_item(h, Some(k), db, true, true, false, true, true), None);
+        }
+    }
+
+    #[test]
+    fn fixed_piercings_stay_out_of_full_pin_and_staged_copies() {
+        let model = crate::LEAD_MAN.hash();
+        let db = ItemDbStatus::from_raw(true, 0, Some(0x0C1E_65EE), true);
+        let pin = [0x01C2_6B79, 0x1CFB_2342, 3, 4, 5, 6, 7].map(|hash| Item { hash, variant: 1 });
+        let kinds = |h| match h {
+            0x01C2_6B79 => Some(0xDF1E_409B),
+            0x1CFB_2342 => Some(0x5C24_26FA),
+            3 => Some(0xCC22_98F7), // catalog earring
+            4 => Some(0x1D4C_528A), // pants
+            _ => None, // anatomy, hair, tattoo
+        };
+        let blockers: Vec<_> = pin[..3].iter().filter_map(|&item| {
+            let kind = classify_wardrobe_save_item(item.hash, kinds(item.hash), db, item.hash == 3, true, false, true, true)?;
+            Some(SaveBlocker { item, kind, label: String::new() })
+        }).collect();
+        let plan = plan_wardrobe_save_fix(&pin, &blockers, kinds, |h| h >= 5);
+        assert_eq!(plan.cleaned_items.as_deref(), Some(&pin[2..]));
+        let mut state = crate::wardrobe_hold::Holds::default();
+        let mut staged = pin.to_vec();
+        for hash in plan.strip_non_saveable { state.update(model, hash, true, "fixer"); }
+        state.filter(model, &mut staged);
+        assert_eq!(staged, pin[2..]);
+        assert!(state.blocks(model, &pin));
+        assert!(!state.blocks(crate::LEAD_WOMAN.hash(), &pin));
     }
 
     #[test]
